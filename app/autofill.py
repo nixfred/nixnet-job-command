@@ -28,11 +28,12 @@ import user_md as UMD
 # ATS platforms where legal name is preferred over preferred/nickname.
 LEGAL_NAME_ATS = ("workday", "google", "microsoft", "github", "oracle", "taleo", "icims", "successfactors")
 
-# Human-only gates: never auto-check or auto-accept.
+# Human-only gates: never auto-check or auto-accept (includes anti-bot "I am a human" attestations).
 CONSENT_RE = re.compile(
     r"privacy|consent|certify|acknowledg|declar|arbitration|background\s+check|"
     r"terms\s+(of|and)|data\s+processing|gdpr|ccpa|agree\s+to|at-will|ai\s+in\s+evaluating|"
-    r"automated\s+decision|non-?compete|post-?employment",
+    r"automated\s+decision|non-?compete|post-?employment|sanctions|export\s+control|"
+    r"human\s+being|automated\s+program",
     re.I,
 )
 
@@ -143,6 +144,15 @@ def _identity_match(label, name, ident):
     nm = (name or "").strip().lower()
     both = lab + " " + nm
 
+    # Never hijack work-auth, visa sponsorship, sanctions, or prior-employment questions just because they contain "country".
+    if re.search(r"authori[sz]|eligib|sponsor|visa|citizen|sanction|worked\s+for|previous|hear\s+about|why\s+", lab, re.I):
+        return None, None
+
+    if re.search(r"country\s+and\s+time\s*zone|time\s*zone", lab, re.I):
+        loc = ident.get("location") or ident.get("country") or ""
+        if loc:
+            return "%s, %s (Eastern Time)" % (loc, ident.get("country") or "United States") if "united states" not in loc.lower() else loc + " (Eastern Time)", "identity:location_tz"
+
     checks = [
         (r"\bpreferred\s*(first\s*)?name\b|^preferred_name$", "preferred_name"),
         (r"\bfirst\s*name\b|^first_name$", "first_name"),
@@ -159,8 +169,8 @@ def _identity_match(label, name, ident):
         (r"\bcity\b", "city"),
         (r"\bstate\b|\bprovince\b", "state"),
         (r"\bzip\b|\bpostal\b", "zip"),
-        (r"\bcountry\b", "country"),
-        (r"\blocation\b|\bwhere\s+are\s+you\s+(located|based)\b", "location"),
+        (r"^\s*country(\s+of\s+residence)?\s*$|^country$", "country"),
+        (r"\blocation\b|\bwhere\s+(are\s+you|do\s+you\s+intend\s+to)\s+(located|based|work)\b", "location"),
     ]
     for rx, key in checks:
         if re.search(rx, lab, re.I) or re.search(rx, nm, re.I):
@@ -206,8 +216,8 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
 
     # 3. Topic shortcuts against confirmed facts + answer library (excluding needs_review & EEO)
     topic_patterns = [
-        (r"authori[sz]ed\s+to\s+work|legally\s+eligib|work\s+authorization|right\s+to\s+work", "authorized to work"),
-        (r"visa\s+sponsor|sponsorship", "visa sponsorship"),
+        (r"authori[sz]ed\s+to\s+work|eligib\w*\s+to\s+work|legally\s+eligib|work\s+authorization|right\s+to\s+work", "authorized to work"),
+        (r"visa\s+sponsor|need\s+sponsorship|require\s+sponsorship|\bsponsorship\b", "visa sponsorship"),
         (r"over\s+(the\s+age\s+of\s+)?18|at\s+least\s+18", "over the age of 18"),
         (r"notice\s+period", "notice period"),
         (r"when\s+can\s+you\s+start|start\s+date|earliest\s+start|available\s+to\s+start", "when can you start"),
@@ -256,8 +266,10 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
         if iq == q_norm or (len(q_norm) > 14 and (iq in q_norm or q_norm in iq)):
             return str(item["a"]).strip(), "custom_answer:" + str(item.get("id") or "matched"), bool(item.get("needs_review"))
 
-    if re.search(r"why\s+.*(work\s+(here|at|with|for)|interested\s+in\s+this\s+(company|role)|join)", label, re.I):
-        pick = ca_by_id.get("why_here") or ca_by_id.get("why_company") or ca_by_id.get("why_role")
+    if re.search(r"why\s+.*(work\s+(here|at|with|for)|interested\s+in|join|this\s+(company|role)|role\b)", label, re.I):
+        pick = ca_by_id.get("why_role") if re.search(r"\brole\b", label, re.I) and ca_by_id.get("why_role") else (
+            ca_by_id.get("why_here") or ca_by_id.get("why_company") or ca_by_id.get("why_role")
+        )
         if pick and (pick.get("a") or "").strip():
             return str(pick["a"]).strip(), "custom_answer:" + str(pick.get("id")), bool(pick.get("needs_review"))
     if re.search(r"proud|project|built|shipped", label, re.I) and ca_by_id.get("proud_project"):
@@ -332,12 +344,13 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             human_gates.append({"kind": "voluntary_eeo", "label": label, "reason": "Voluntary demographic question left blank."})
             continue
 
-        if CONSENT_RE.search(label) or CONSENT_RE.search(name):
+        opt_blob = " ".join(str(o.get("label") or "") for o in options)
+        if CONSENT_RE.search(label) or CONSENT_RE.search(name) or CONSENT_RE.search(opt_blob):
             field_plan.append({
                 "label": label, "name": name, "type": ftype, "required": required,
                 "action": "human_consent", "value": "", "source": "policy:human_consent",
             })
-            human_gates.append({"kind": "consent", "label": label, "reason": "Consent/declaration must be accepted by the candidate."})
+            human_gates.append({"kind": "consent", "label": label, "reason": "Consent, compliance, or human attestation must be answered by the candidate."})
             continue
 
         if required:
@@ -393,6 +406,11 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             continue
 
         selected_opt = _match_option(val, options) if options else None
+        if options and not selected_opt and src == "default:source":
+            for cand in (job.get("source") or "", "LinkedIn", "Company Website", "Company Careers", "Job Board", "Other"):
+                selected_opt = _match_option(cand, options)
+                if selected_opt:
+                    break
         if options and not selected_opt:
             # Dropdown value didn't match an allowed option cleanly: ask human rather than guessing.
             field_plan.append({

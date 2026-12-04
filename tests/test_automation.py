@@ -123,6 +123,14 @@ class AutomationUnitTests(unittest.TestCase):
             {"label": "Resume/CV", "name": "resume", "type": "input_file", "required": True},
             {"label": "Are you legally authorized to work in the US?", "name": "q1", "type": "multi_value_single_select", "required": True,
              "options": [{"label": "Yes", "value": "1"}, {"label": "No", "value": "0"}]},
+            {"label": "Are you currently eligible to work in your country of residence?", "name": "q1b", "type": "multi_value_single_select", "required": True,
+             "options": [{"label": "Yes", "value": "1"}, {"label": "No", "value": "0"}]},
+            {"label": "Do you now or in the future require visa sponsorship to continue working in your country of residence?", "name": "q2", "type": "multi_value_single_select", "required": True,
+             "options": [{"label": "Yes", "value": "1"}, {"label": "No", "value": "0"}]},
+            {"label": "Which of the following best describes you?", "name": "q_human", "type": "multi_value_single_select", "required": True,
+             "options": [{"label": "I am an AI or automated program", "value": "ai"}, {"label": "I am a human being", "value": "h"}]},
+            {"label": "How did you hear about this opportunity?", "name": "q_src", "type": "multi_value_single_select", "required": True,
+             "options": [{"label": "Company Website", "value": "web"}, {"label": "LinkedIn", "value": "li"}]},
             {"label": "Gender", "name": "gender", "type": "multi_value_single_select", "required": False},
             {"label": "I certify and agree to the privacy notice", "name": "consent", "type": "checkbox", "required": True},
             {"label": "Favorite obscure benchmark?", "name": "q99", "type": "input_text", "required": True},
@@ -138,6 +146,12 @@ class AutomationUnitTests(unittest.TestCase):
         self.assertEqual(by_name["resume"]["action"], "upload")
         self.assertEqual(by_name["q1"]["action"], "select")
         self.assertEqual(by_name["q1"]["value"], "Yes")
+        self.assertEqual(by_name["q1b"]["action"], "select")
+        self.assertEqual(by_name["q1b"]["value"], "Yes")
+        self.assertEqual(by_name["q2"]["action"], "select")
+        self.assertEqual(by_name["q2"]["value"], "No")
+        self.assertEqual(by_name["q_human"]["action"], "human_consent")
+        self.assertEqual(by_name["q_src"]["action"], "select")
         self.assertEqual(by_name["gender"]["action"], "skip_voluntary")
         self.assertEqual(by_name["consent"]["action"], "human_consent")
         self.assertEqual(by_name["q99"]["action"], "ask_human")
