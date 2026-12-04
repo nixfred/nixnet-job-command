@@ -29,7 +29,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+from urllib.parse import quote as _url_quote
 
 import custom_answers as CA
 import markdown as MD
@@ -915,6 +917,72 @@ def load_tailored_bundle(resumes_dir, ref):
         with open(md_path, encoding="utf-8") as f:
             bundle["markdown"] = f.read()
     return bundle
+
+
+def reveal_label(platform=None):
+    """OS-appropriate button label for revealing a tailored CV file."""
+    plat = platform or sys.platform
+    if plat == "darwin":
+        return "Show in Finder"
+    if plat == "win32":
+        return "Show in Explorer"
+    return "Show in folder"
+
+
+def reveal_in_file_manager(path, platform=None, timeout=5):
+    """Open the OS file manager with `path` highlighted/selected.
+
+    Stdlib only. Respects NJC_NO_REVEAL=1 (useful in headless CI/tests).
+    - macOS:  `open -R <path>` opens Finder with the file highlighted (no TCC AppleEvent prompt).
+    - Windows: `explorer /select,<path>`.
+    - Linux:  FreeDesktop FileManager1.ShowItems via dbus-send, falling back to xdg-open on parent dir.
+    """
+    abs_path = os.path.realpath(str(path or ""))
+    if not abs_path or not os.path.isfile(abs_path):
+        return {"ok": False, "error": "File does not exist on disk", "path": abs_path}
+    if os.environ.get("NJC_NO_REVEAL") == "1":
+        return {"ok": False, "skipped": True, "error": "Reveal disabled by NJC_NO_REVEAL=1", "path": abs_path}
+
+    plat = platform or sys.platform
+    label = reveal_label(plat)
+    try:
+        if plat == "darwin":
+            open_bin = shutil.which("open") or "/usr/bin/open"
+            if not os.path.isfile(open_bin):
+                return {"ok": False, "error": "macOS 'open' command not found", "path": abs_path, "label": label}
+            p = subprocess.run([open_bin, "-R", abs_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+            if p.returncode == 0:
+                return {"ok": True, "path": abs_path, "file": os.path.basename(abs_path), "engine": "Finder", "label": label}
+            err = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()[:240]
+            return {"ok": False, "error": err or ("open -R exited %d" % p.returncode), "path": abs_path, "label": label}
+
+        if plat == "win32":
+            subprocess.Popen(["explorer", "/select," + os.path.normpath(abs_path)])
+            return {"ok": True, "path": abs_path, "file": os.path.basename(abs_path), "engine": "Explorer", "label": label}
+
+        # Linux / BSD desktop
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return {"ok": False, "error": "No desktop display (DISPLAY/WAYLAND_DISPLAY unset)", "path": abs_path, "label": label}
+        dbus_bin = shutil.which("dbus-send")
+        if dbus_bin:
+            uri = "file://" + _url_quote(abs_path, safe="/:@-._~")
+            p = subprocess.run(
+                [
+                    dbus_bin, "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
+                    "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+                    "array:string:" + uri, "string:",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            )
+            if p.returncode == 0:
+                return {"ok": True, "path": abs_path, "file": os.path.basename(abs_path), "engine": "FileManager1", "label": label}
+        xdg = shutil.which("xdg-open")
+        if xdg:
+            subprocess.Popen([xdg, os.path.dirname(abs_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True, "path": abs_path, "file": os.path.basename(abs_path), "engine": "xdg-open", "label": label}
+        return {"ok": False, "error": "No file manager launcher (dbus-send/xdg-open) found", "path": abs_path, "label": label}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "path": abs_path, "label": label}
 
 
 def list_tailored(resumes_dir):

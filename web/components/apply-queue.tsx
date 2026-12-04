@@ -278,7 +278,7 @@ function QueueJob({
       {/* centre: tailored CV + answers */}
       <section className="flex min-w-0 flex-col gap-4">
         <DuplicateBanner job={job} />
-        <TailoredResumeCard job={job} compact />
+        <TailoredResumeCard job={job} compact onApply={() => tick(0, true)} />
         <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-card px-5 py-3">
           <h2 className="label-mono">answers for {job.company}</h2>
           {!!answers.length && (

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -162,6 +163,41 @@ class AutomationUnitTests(unittest.TestCase):
         self.assertEqual(pkt_wd["identity"]["name_mode"], "legal")
         self.assertEqual(pkt_wd["identity"]["first_name"], "Alexander")
 
+    def test_reveal_in_file_manager_helpers(self):
+        self.assertEqual(RES.reveal_label("darwin"), "Show in Finder")
+        self.assertEqual(RES.reveal_label("win32"), "Show in Explorer")
+        self.assertEqual(RES.reveal_label("linux"), "Show in folder")
+
+        # Missing file fails loudly
+        miss = RES.reveal_in_file_manager("/nonexistent/path/resume.pdf", platform="darwin")
+        self.assertFalse(miss["ok"])
+
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            tf.write(b"%PDF-1.4\n")
+            tmp_pdf = tf.name
+        try:
+            with mock.patch.dict(os.environ, {"NJC_NO_REVEAL": "1"}):
+                skipped = RES.reveal_in_file_manager(tmp_pdf, platform="darwin")
+                self.assertFalse(skipped["ok"])
+                self.assertTrue(skipped.get("skipped"))
+
+            env_clean = dict(os.environ)
+            env_clean.pop("NJC_NO_REVEAL", None)
+            fake_proc = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+            with mock.patch.dict(os.environ, env_clean, clear=True), \
+                 mock.patch.object(RES.shutil, "which", return_value="/usr/bin/open"), \
+                 mock.patch.object(RES.os.path, "isfile", side_effect=lambda p: True), \
+                 mock.patch.object(RES.subprocess, "run", return_value=fake_proc) as run_mock:
+                ok = RES.reveal_in_file_manager(tmp_pdf, platform="darwin")
+                self.assertTrue(ok["ok"])
+                self.assertEqual(ok["engine"], "Finder")
+                called_cmd = run_mock.call_args[0][0]
+                self.assertEqual(called_cmd[0], "/usr/bin/open")
+                self.assertEqual(called_cmd[1], "-R")
+                self.assertEqual(called_cmd[2], os.path.realpath(tmp_pdf))
+        finally:
+            os.unlink(tmp_pdf)
+
 
 class AutomationApiTests(unittest.TestCase):
     @classmethod
@@ -272,6 +308,37 @@ class AutomationApiTests(unittest.TestCase):
         self.assertTrue(prep["live"])
         self.assertIn("readiness", prep["packet"])
         self.assertTrue(prep["packet"]["safety_policy"]["never_submit"])
+
+        # Reveal endpoint + reveal=True on tailor (mocked so tests never pop a file manager)
+        code, job_res = self.req("GET", "/api/jobs/J-001/resume")
+        self.assertEqual(code, 200)
+        self.assertTrue(job_res.get("reveal_label"))
+
+        seen_paths = []
+        def fake_reveal(p):
+            seen_paths.append(p)
+            return {"ok": True, "path": p, "file": os.path.basename(p), "engine": "Finder", "label": "Show in Finder"}
+
+        with mock.patch.object(RES, "reveal_in_file_manager", side_effect=fake_reveal):
+            code, rev_tailor = self.req("POST", "/api/jobs/J-001/resume/tailor", {"cover_letter": True, "render_pdf": False, "reveal": True})
+            self.assertEqual(code, 200)
+            self.assertTrue(rev_tailor["revealed"]["ok"])
+            self.assertEqual(len(seen_paths), 1)
+            self.assertIn(os.path.join("resumes", "tailored"), seen_paths[0])
+
+            code, rev = self.req("POST", "/api/jobs/J-001/resume/reveal", {})
+            self.assertEqual(code, 200)
+            self.assertTrue(rev["ok"])
+            self.assertEqual(len(seen_paths), 2)
+
+            code, rev_cl = self.req("POST", "/api/jobs/J-001/resume/reveal", {"target": "cover_letter"})
+            self.assertEqual(code, 200)
+            self.assertTrue(rev_cl["ok"])
+            self.assertIn("CoverLetter", seen_paths[2])
+
+        # Reveal on an untailored job returns 404
+        code, _ = self.req("POST", "/api/jobs/J-002/resume/reveal", {})
+        self.assertEqual(code, 404)
 
     def test_new_skills_listed(self):
         code, sk = self.req("GET", "/api/skills")

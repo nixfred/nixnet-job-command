@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 - 2026-12-04
+
+- **Reveal tailored CV in Finder / folder (`app/resume.py`, `app/server.py`)**: adds `POST /api/jobs/<ref>/resume/reveal` and optional `reveal: true` on `POST /api/jobs/<ref>/resume/tailor` and `/prepare` (default `false` for API/batch scripts; enabled on UI clicks). Opens macOS Finder (`open -R`), Windows Explorer (`explorer /select,`), or Linux desktop file managers (`FileManager1.ShowItems` / `xdg-open`) with the exact tailored PDF highlighted, restricted strictly to files inside `resumes/tailored/`
+- **Tailored CV card UX (`web/components/tailored-resume.tsx`)**: displays an unmistakable active upload filename + full disk path bar with a one-click `Show in Finder` (or OS-appropriate) button, and puts a prominent primary **Apply ↗** button right next to **Re-tailor CV** (also ticking step 1 on `/queue`)
+
 ## 0.6.0 - 2026-12-04
 
 Deep plain-text automation: per-job tailored resumes from a single `master.md`, a living `user.md` candidate dossier, official public ATS crawling, pre-flight Application Packets, batch prep, and a live Chrome/Brave form filler that stops cleanly on the Review page.

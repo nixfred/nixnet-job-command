@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { ChevronDownIcon } from "lucide-react"
+import { ChevronDownIcon, FolderOpenIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { CopyButton } from "@/components/job-bits"
@@ -13,12 +13,20 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { api, refreshAll, useJobPacket, useJobResume } from "@/lib/api"
-import type { JobDetail, JobResumeInfo } from "@/lib/types"
+import { api, refreshAll, safeUrl, useJobPacket, useJobResume } from "@/lib/api"
+import type { JobDetail, JobResumeInfo, RevealResult } from "@/lib/types"
 
 const STYLES = ["clean-blue", "cyber-cyan", "minimal-ats"] as const
 
-export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; compact?: boolean }) {
+export function TailoredResumeCard({
+  job,
+  compact = false,
+  onApply,
+}: {
+  job: JobDetail
+  compact?: boolean
+  onApply?: () => void
+}) {
   const { data: resume } = useJobResume(job.ref)
   const { data: packet } = useJobPacket(job.ref)
   const [busy, setBusy] = React.useState<string | null>(null)
@@ -30,6 +38,28 @@ export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; c
   const style = styleChoice?.ref === job.ref ? styleChoice.value : resume?.style || "clean-blue"
   const draftKey = `${job.ref}:${resume?.updated_at ?? ""}`
   const draftMd = draft?.key === draftKey ? draft.value : resume?.markdown ?? ""
+  const applyUrl = safeUrl(job.apply_url || job.posting_url)
+  const revealLabel = resume?.reveal_label || "Show in folder"
+  const activeFile = resume?.pdf_file || resume?.md_file || ""
+  const activePath = resume?.pdf_path || resume?.md_path || ""
+
+  const revealFile = async (target: "resume" | "cover_letter" = "resume") => {
+    setBusy(target === "cover_letter" ? "reveal-cl" : "reveal")
+    try {
+      const r = await api<RevealResult>(`/api/jobs/${encodeURIComponent(job.ref)}/resume/reveal`, {
+        method: "POST",
+        body: { target },
+      })
+      if (r.ok) {
+        toast(`Highlighted ${r.file || activeFile} in ${r.engine || "folder"}`)
+      } else {
+        toast.warning(r.error || `Could not open ${r.label || revealLabel}`)
+      }
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const tailor = async (editedMd?: string) => {
     setBusy(editedMd ? "rebuild" : "tailor")
@@ -40,10 +70,19 @@ export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; c
           style,
           cover_letter: withCover,
           render_pdf: true,
+          reveal: true,
           ...(editedMd ? { markdown: editedMd } : {}),
         },
       })
-      toast(r.pdf_file ? `Built ${r.pdf_file}` : `Saved ${r.md_file || "tailored CV"}`)
+      const built = r.pdf_file || r.md_file || "tailored CV"
+      if (r.revealed?.ok) {
+        toast(`Built ${built} · Highlighted in ${r.revealed.engine || "folder"}`)
+      } else {
+        toast(`Built ${built}`)
+        if (r.revealed && !r.revealed.ok && !r.revealed.skipped) {
+          toast.warning(`Could not open ${r.revealed.label || revealLabel}: ${r.revealed.error || "unknown error"}`)
+        }
+      }
       await refreshAll()
     } catch {
     } finally {
@@ -58,14 +97,18 @@ export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; c
         `/api/jobs/${encodeURIComponent(job.ref)}/prepare`,
         {
           method: "POST",
-          body: { crawl: true, tailor: true, style, cover_letter: withCover, render_pdf: true },
+          body: { crawl: true, tailor: true, style, cover_letter: withCover, render_pdf: true, reveal: true },
         }
       )
       if (r.live === false) {
         toast.warning(`Posting appears gone: ${r.crawl?.closed_reason || "not found"}`)
       } else {
         const qn = r.crawl?.questions_count ? `, crawled ${r.crawl.questions_count} form fields` : ""
-        toast(`Prepared ${job.ref}${qn}${r.resume?.pdf_file ? ` · ${r.resume.pdf_file}` : ""}`)
+        const rev = r.resume?.revealed?.ok ? ` · Highlighted in ${r.resume.revealed.engine || "folder"}` : ""
+        toast(`Prepared ${job.ref}${qn}${r.resume?.pdf_file ? ` · ${r.resume.pdf_file}` : ""}${rev}`)
+        if (r.resume?.revealed && !r.resume.revealed.ok && !r.resume.revealed.skipped) {
+          toast.warning(`Could not open ${r.resume.revealed.label || revealLabel}: ${r.resume.revealed.error || "unknown error"}`)
+        }
       }
       await refreshAll()
     } catch {
@@ -117,17 +160,71 @@ export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; c
           {resume?.is_example && " Using example master.md: add yours in Data & API."}
         </CardDescription>
         <CardAction>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button size="sm" onClick={prepareAll} disabled={!!busy}>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button size="sm" variant="outline" onClick={prepareAll} disabled={!!busy}>
               {busy === "prepare" ? "Preparing…" : "Prepare all"}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => tailor()} disabled={!!busy}>
+            <Button
+              size="default"
+              variant="secondary"
+              className="border border-mint/40 font-semibold"
+              onClick={() => tailor()}
+              disabled={!!busy}
+            >
               {busy === "tailor" ? "Tailoring…" : resume?.tailored ? "Re-tailor CV" : "Tailor CV"}
             </Button>
+            {applyUrl !== "#" ? (
+              <Button asChild size="default" className="px-4 font-bold">
+                <a href={applyUrl} target="_blank" rel="noopener noreferrer" onClick={onApply}>
+                  Apply ↗
+                </a>
+              </Button>
+            ) : (
+              <Button size="default" className="px-4 font-bold" disabled>
+                Apply ↗
+              </Button>
+            )}
           </div>
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
+        {resume?.tailored && activeFile && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-mint/35 bg-accent/45 px-3 py-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">Upload file</span>
+                <code className="truncate font-mono text-sm font-semibold text-mint" title={activePath || activeFile}>
+                  {activeFile}
+                </code>
+              </div>
+              {activePath && (
+                <div className="truncate font-mono text-[11px] text-muted-foreground" title={activePath}>
+                  {activePath}
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="secondary"
+                className="border border-mint/35"
+                onClick={() => revealFile("resume")}
+                disabled={!!busy}
+              >
+                <FolderOpenIcon className="size-3" />
+                {busy === "reveal" ? "Opening…" : revealLabel}
+              </Button>
+              {resume.pdf_url && (
+                <Button asChild size="xs" variant="outline">
+                  <a href={resume.pdf_url} target="_blank" rel="noopener noreferrer">
+                    Open PDF ↗
+                  </a>
+                </Button>
+              )}
+              {activePath && <CopyButton text={activePath} label="Copy path" size="xs" />}
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <div className="flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs">
             <span className="text-muted-foreground">Style:</span>
@@ -150,13 +247,6 @@ export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; c
             <input type="checkbox" checked={withCover} onChange={(e) => setWithCover(e.target.checked)} />
             <span>+ Cover letter PDF</span>
           </label>
-          {resume?.pdf_url && (
-            <Button asChild size="xs" variant="outline">
-              <a href={resume.pdf_url} target="_blank" rel="noopener noreferrer">
-                Open PDF ↗
-              </a>
-            </Button>
-          )}
           {resume?.html_url && (
             <Button asChild size="xs" variant="outline">
               <a href={resume.html_url} target="_blank" rel="noopener noreferrer">
@@ -171,13 +261,18 @@ export function TailoredResumeCard({ job, compact = false }: { job: JobDetail; c
               </a>
             </Button>
           )}
-          {resume?.pdf_path && <CopyButton text={resume.pdf_path} label="Copy PDF path" size="xs" />}
           {resume?.cover_letter?.pdf_url && (
-            <Button asChild size="xs" variant="outline">
-              <a href={resume.cover_letter.pdf_url} target="_blank" rel="noopener noreferrer">
-                Cover letter PDF ↗
-              </a>
-            </Button>
+            <>
+              <Button asChild size="xs" variant="outline">
+                <a href={resume.cover_letter.pdf_url} target="_blank" rel="noopener noreferrer">
+                  Cover letter PDF ↗
+                </a>
+              </Button>
+              <Button size="xs" variant="outline" onClick={() => revealFile("cover_letter")} disabled={!!busy}>
+                <FolderOpenIcon className="size-3" />
+                {busy === "reveal-cl" ? "Opening…" : "Show letter"}
+              </Button>
+            </>
           )}
         </div>
 

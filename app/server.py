@@ -929,6 +929,7 @@ def job_resume_out(c, ref):
             "master_exists": exists,
             "is_example": is_example,
             "chrome_available": bool(RES.find_browser_binary()),
+            "reveal_label": RES.reveal_label(),
             "styles": list(RES.STYLES),
         }
     out = _bundle_urls(bundle)
@@ -936,6 +937,7 @@ def job_resume_out(c, ref):
     out["master_exists"] = exists
     out["is_example"] = is_example
     out["chrome_available"] = bool(RES.find_browser_binary())
+    out["reveal_label"] = RES.reveal_label()
     out["styles"] = list(RES.STYLES)
     return out
 
@@ -996,7 +998,38 @@ def tailor_job_resume(c, ref, b, actor="resume-tailor"):
     out["tailored"] = True
     out["markdown"] = tailored_md
     out["is_example_master"] = is_example
+    out["reveal_label"] = RES.reveal_label()
+    if b.get("reveal"):
+        reveal_target = bundle.get("pdf_path") or bundle.get("md_path")
+        out["revealed"] = _safe_reveal_tailored(reveal_target)
     return out
+
+
+def _safe_reveal_tailored(target_path):
+    """Reveal a file only if it resolves strictly inside RESUMES/tailored."""
+    tailored_real = os.path.realpath(os.path.join(RESUMES, "tailored"))
+    target_real = os.path.realpath(str(target_path or ""))
+    if not target_real.startswith(tailored_real + os.sep) or not os.path.isfile(target_real):
+        return {"ok": False, "missing": True, "error": "Tailored resume file not found on disk", "label": RES.reveal_label()}
+    return RES.reveal_in_file_manager(target_real)
+
+
+def reveal_job_resume(c, ref, b=None):
+    """Reveal the tailored CV (or cover letter) for `ref` in the OS file manager."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    bundle = RES.load_tailored_bundle(RESUMES, ref)
+    if not bundle:
+        return {"ok": False, "missing": True, "error": "No tailored CV for %s yet." % ref, "label": RES.reveal_label()}
+    b = dict(b or {})
+    target = None
+    if b.get("target") == "cover_letter":
+        cl = bundle.get("cover_letter") or {}
+        target = cl.get("pdf_path") or (os.path.join(RESUMES, "tailored", cl["md_file"]) if cl.get("md_file") else None)
+    else:
+        target = bundle.get("pdf_path") or bundle.get("md_path")
+    return _safe_reveal_tailored(target)
 
 def crawl_job_ats(c, ref, b, actor="ats-crawler"):
     """Fetch live status, full JD, and form questions from official Greenhouse/Ashby/Lever public APIs."""
@@ -1081,6 +1114,7 @@ def prepare_job_full(c, ref, b, actor="auto-prep"):
             "style": b.get("style"),
             "cover_letter": bool(b.get("cover_letter")),
             "render_pdf": b.get("render_pdf", True) is not False,
+            "reveal": bool(b.get("reveal")),
         }, actor=actor)
     packet = job_packet_out(c, ref)
     return {
@@ -1782,6 +1816,12 @@ class H(BaseHTTPRequestHandler):
         if m and method == "POST":
             r = tailor_job_resume(c, m.group(1), b, actor=actor)
             return self.send(200, r) if r else self.send(404, {"error": "not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume/reveal$", p)
+        if m and method == "POST":
+            r = reveal_job_resume(c, m.group(1), b)
+            if r is None or r.get("missing"):
+                return self.send(404, r or {"error": "not found"})
+            return self.send(200, r)
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/crawl$", p)
         if m and method == "POST":
             r = crawl_job_ats(c, m.group(1), b, actor=actor)

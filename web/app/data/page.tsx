@@ -324,7 +324,8 @@ const API_ROWS: [React.ReactNode, React.ReactNode][] = [
     <C key="c">GET /api/resumes</C>,
     <>
       Master CV overview and tailored CV list. <C>GET|POST /api/resumes/master</C> reads or saves <C>master.md</C>;{" "}
-      <C>POST /api/jobs/J-001/resume/tailor</C> generates per-job <C>.md/.txt/.html/.pdf</C>
+      <C>POST /api/jobs/J-001/resume/tailor</C> generates per-job <C>.md/.txt/.html/.pdf</C> (pass <C>reveal: true</C> or
+      call <C>POST /api/jobs/J-001/resume/reveal</C> to highlight it in Finder/folder)
     </>,
   ],
   [

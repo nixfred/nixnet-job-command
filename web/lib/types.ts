@@ -264,6 +264,16 @@ export interface ResumeGuard {
   issues: string[]
 }
 
+export interface RevealResult {
+  ok: boolean
+  path?: string
+  file?: string
+  engine?: string
+  label?: string
+  error?: string
+  skipped?: boolean
+}
+
 export interface JobResumeInfo {
   ref: string
   tailored: boolean
@@ -271,6 +281,8 @@ export interface JobResumeInfo {
   master_exists?: boolean
   is_example?: boolean
   chrome_available?: boolean
+  reveal_label?: string
+  revealed?: RevealResult
   styles?: string[]
   style?: string
   stem?: string
