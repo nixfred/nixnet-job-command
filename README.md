@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.5.1-7ff9bc?style=flat-square&labelColor=070707" alt="0.5.1">
+  <img src="https://img.shields.io/badge/version-0.6.0-7ff9bc?style=flat-square&labelColor=070707" alt="0.6.0">
   <img src="https://img.shields.io/badge/python-3.9%2B-0c9793?style=flat-square&labelColor=070707" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/deps-stdlib%20only-17a07e?style=flat-square&labelColor=070707" alt="stdlib only">
   <img src="https://img.shields.io/badge/license-MIT-52ca9a?style=flat-square&labelColor=070707" alt="MIT">
@@ -66,8 +66,11 @@ The repo ships the agent side too. `AGENTS.md` is the rulebook an agent reads fi
 | `hn-hiring-to-tracker` | Reads the Hacker News "Who is hiring?" thread |
 | `job-boards-to-tracker` | Runs the board skills above as one sweep, with one combined report |
 | `porch-mail` | Porch Mail's own guide for agents: read, search and organise mail and write drafts from the command line. It cannot send |
-| `job-pick-and-prepare` | Picks the strongest role in your queue and fills its form up to the review page |
-| `linkedin-easy-apply-prepare` | Finds a fresh Easy Apply role and fills it up to the review page |
+| `job-pick-and-prepare` | Picks the strongest role in your queue, tailors its CV from `master.md`, and fills its form up to the review page |
+| `job-tailor-resume-prepare` | Tailors a role-specific plain-text Markdown CV (and optional cover letter) from `master.md`, truth-checks it, and compiles an ATS-clean PDF |
+| `job-batch-prepare` | Runs live ATS crawls, per-job tailored PDFs, custom answers, and one consolidated missing-facts interview across your top queued roles |
+| `linkedin-easy-apply-prepare` | Finds a fresh Easy Apply role, tailors its CV, and fills its form up to the review page |
+| `job-sync-markdown` | Keeps plain-text `data/user.md`, `data/resumes/master.md`, and per-role `.md` files synced with the local database |
 
 **[docs/skills.md](docs/skills.md) says how to set them up and what to type for each one**, and the app lists them under Settings → Agent skills, with a button to copy each command.
 

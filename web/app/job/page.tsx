@@ -20,6 +20,7 @@ import {
   StretchReason,
   WhoToContact,
 } from "@/components/job-sections"
+import { TailoredResumeCard } from "@/components/tailored-resume"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -438,6 +439,7 @@ function JobView({ job }: { job: JobDetail }) {
       </div>
 
       <DuplicateBanner job={job} />
+      <TailoredResumeCard job={job} />
       <WhoToContact job={job} />
       <CustomAnswersCard job={job} />
 

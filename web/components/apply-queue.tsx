@@ -13,6 +13,7 @@ import { openAddJob } from "@/components/add-job"
 import { typingOrDialog } from "@/components/app-shell"
 import { copyText, CopyButton, JobBadges, JobLink, Ref, StarButton, StatusBadge } from "@/components/job-bits"
 import { caItems, confirmDuplicates, CustomAnswersCard, DueCallout, DuplicateBanner, StretchReason, WhoToContact } from "@/components/job-sections"
+import { TailoredResumeCard } from "@/components/tailored-resume"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
@@ -274,9 +275,10 @@ function QueueJob({
         </div>
       </section>
 
-      {/* centre: answers */}
+      {/* centre: tailored CV + answers */}
       <section className="flex min-w-0 flex-col gap-4">
         <DuplicateBanner job={job} />
+        <TailoredResumeCard job={job} compact />
         <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-card px-5 py-3">
           <h2 className="label-mono">answers for {job.company}</h2>
           {!!answers.length && (

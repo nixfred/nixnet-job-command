@@ -24,7 +24,13 @@ Choose one role, not a shortlist, unless the user asks for alternatives. Say why
 
 Recommending a role does not start its application. Go on to the live form only when the user asks you to prepare it.
 
-## 3. Check the vacancy is still live
+## 3. Pre-flight: check live posting, tailor the CV, and build the fill packet
+
+Before opening the browser:
+
+1. If the posting is Greenhouse, Ashby or Lever and missing `jd` or `questions`, call `POST /api/jobs/<ref>/crawl` to confirm it is live and pull the exact form schema. If it returns `live: false`, `PATCH` the role to `Closed` with `closed_reason: "Not accepting applications"`, log activity, and pick again.
+2. Check `GET /api/resumes`: if `master_exists` is true and this role does not yet have a tailored CV (or the user asked for a fresh one), call `POST /api/jobs/<ref>/resume/tailor` (or follow `/job-tailor-resume-prepare` for a deeper JD-grounded pass) so the form gets a custom-tailored PDF built from `master.md` rather than a generic resume. Confirm `guard.ok` is true.
+3. Call `GET /api/jobs/<ref>/packet` for the complete rule-checked field plan (`identity`, `resume.pdf_path`, `field_plan`, `missing_facts`, `human_gates`). If `missing_facts` lists required questions, ask the candidate once and save reusable answers via `POST /api/profile/facts` (which also updates `user.md`).
 
 Open the role's `apply_url` in the candidate's own signed-in browser and confirm the title and the employer or recruiter match the tracked role. If the vacancy has gone, `PATCH` the role to `Closed` with `closed_reason: "Not accepting applications"`, add an activity line, and pick again.
 
@@ -33,10 +39,10 @@ Open the role's `apply_url` in the candidate's own signed-in browser and confirm
 Read `docs/ats-notes.md` for the site you are on. Then:
 
 1. Read every visible field and requirement before you fill anything.
-2. Check prefilled values against the profile, and correct stale ones.
-3. Upload the resume the profile names (`default_resume`, or the role's `resume_version`) through the file input. Confirm the file name shown and any size limit.
-4. Use the role's `custom_answers` and the answer library (`GET /api/answers`) for long answers. Fit each to the question, keep its facts exact, and run it through `POST /api/profile/check`. An answer marked `needs_review` needs the candidate's eyes before it is used.
-5. Answer screening questions only from the profile's facts. For a required unknown, ask the candidate, use their wording, and save a reusable answer with `POST /api/profile/facts`.
+2. Check prefilled values against `packet.identity` (using legal vs preferred name per the ATS), and correct stale ones.
+3. Upload the role's tailored PDF (`packet.resume.pdf_path`, or `default_resume` if no `master.md` is configured) through the file input. Confirm the file name shown and any size limit.
+4. Use `packet.field_plan`, `custom_answers` and the answer library (`GET /api/answers`) for long answers. Fit each to the question, keep its facts exact, and run any newly drafted text through `POST /api/profile/check`. An answer marked `needs_review` needs the candidate's eyes before it is used.
+5. Answer screening questions only from confirmed facts (`packet.field_plan` / `GET /api/profile`). For a required unknown, ask the candidate, use their wording, and save a reusable answer with `POST /api/profile/facts`.
 6. Leave voluntary demographic questions blank.
 7. Leave optional signals alone: "top choice", recruiter messages, follows, alerts, profile updates.
 8. Three different attempts at one field, then stop and ask the candidate to fill it. Report the field and what you tried.

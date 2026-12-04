@@ -3,7 +3,7 @@
 import useSWR, { mutate } from "swr"
 import { toast } from "sonner"
 
-import type { FeedbackNote, Job, JobDetail, LibraryAnswer, Policy, ProfileInfo, Progress, Settings, SkillsInfo } from "@/lib/types"
+import type { ApplicationPacket, FeedbackNote, Job, JobDetail, JobResumeInfo, LibraryAnswer, Policy, ProfileInfo, Progress, ResumesOverview, Settings, SkillsInfo } from "@/lib/types"
 
 export class ApiError extends Error {
   constructor(
@@ -122,6 +122,11 @@ export const useFeedback = () => useSWR<FeedbackNote[]>("/api/feedback", fetcher
 export const useProgress = () => useSWR<Progress>("/api/progress", fetcher)
 export const useProfile = () => useSWR<ProfileInfo>("/api/profile", fetcher)
 export const useSkills = () => useSWR<SkillsInfo>("/api/skills", fetcher)
+export const useResumes = () => useSWR<ResumesOverview>("/api/resumes", fetcher)
+export const useJobResume = (ref: string | null) =>
+  useSWR<JobResumeInfo>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/resume" : null, fetcher)
+export const useJobPacket = (ref: string | null) =>
+  useSWR<ApplicationPacket>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/packet" : null, fetcher)
 
 // Display settings with the original UI's fallbacks.
 export function display(s: Stats | undefined) {

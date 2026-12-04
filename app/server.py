@@ -14,6 +14,10 @@ import company_policy as CP
 import profile_rules as PR
 import markdown as MD
 import skills as SK
+import user_md as UMD
+import resume as RES
+import ats_fetch as ATS
+import autofill as AF
 from config import CFG, VERSION
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, quote
@@ -22,6 +26,8 @@ ROOT = CFG.app_dir
 DATA = CFG.data_dir
 STATIC = os.path.join(ROOT, "static")
 SHOTS = os.path.join(DATA, "screenshots")
+RESUMES = CFG.resumes_dir
+USER_MD = CFG.user_md_path
 DB = os.path.join(DATA, CFG.db_file)
 SEED = CFG.seed_path
 PORT = CFG.port
@@ -35,12 +41,14 @@ def configure_alerts():
 
 def apply_runtime():
     """Reload config (used by tests that set env after import)."""
-    global ROOT, DATA, STATIC, SHOTS, DB, SEED, PORT, BIND, PROGRESS_START
+    global ROOT, DATA, STATIC, SHOTS, RESUMES, USER_MD, DB, SEED, PORT, BIND, PROGRESS_START
     CFG.reload()
     ROOT = CFG.app_dir
     DATA = CFG.data_dir
     STATIC = os.path.join(ROOT, "static")
     SHOTS = os.path.join(DATA, "screenshots")
+    RESUMES = CFG.resumes_dir
+    USER_MD = CFG.user_md_path
     DB = os.path.join(DATA, CFG.db_file)
     SEED = CFG.seed_path
     PORT = CFG.port
@@ -787,6 +795,304 @@ def markdown_import(c, b, actor="import"):
     return out
 
 
+# ---- plain-text user.md dossier, per-job tailored resumes, public ATS crawl & autofill packets ----
+
+def user_md_render(c):
+    return UMD.export_user_md(
+        profile=CFG.profile,
+        rules=profile_rules(c),
+        facts=profile_facts(c),
+        identity=_setting(c, "identity", None),
+        fit=CFG.fit,
+        updated_at=today_et().isoformat(),
+    )
+
+def _maybe_refresh_user_md(c):
+    if USER_MD and os.path.isfile(USER_MD):
+        try:
+            UMD.write_atomic(USER_MD, user_md_render(c))
+        except OSError:
+            pass
+
+def user_md_export(c):
+    text = user_md_render(c)
+    UMD.write_atomic(USER_MD, text)
+    return {
+        "path": USER_MD,
+        "bytes": len(text.encode("utf-8")),
+        "facts": len(profile_facts(c)),
+        "rules": len(profile_rules(c)),
+    }
+
+def user_md_sync(c, b, actor="user-md"):
+    """Read user.md (from body.text or USER_MD on disk), merge confirmed facts & rules, and write back normalized user.md."""
+    raw = b.get("text") if isinstance(b, dict) else None
+    if raw is None:
+        if not os.path.isfile(USER_MD):
+            return {"ok": False, "error": "user.md not found at %s; export it first or pass {\"text\": ...}" % USER_MD}
+        with open(USER_MD, encoding="utf-8") as f:
+            raw = f.read()
+    parsed = UMD.parse_user_md(raw)
+    stored_facts = _setting(c, PR.FACTS_KEY, [])
+    stored_rules = _setting(c, PR.RULES_KEY, [])
+    before_f = len(stored_facts)
+    before_r = len(stored_rules)
+    for f in parsed["facts"]:
+        f = dict(f)
+        f.setdefault("confirmed", today_et().isoformat())
+        stored_facts = PR.upsert_fact(stored_facts, f)
+    for r in parsed["rules"]:
+        r = dict(r)
+        r.setdefault("added", today_et().isoformat())
+        stored_rules = PR.add_rule(stored_rules, r)
+    _set_setting(c, PR.FACTS_KEY, stored_facts)
+    _set_setting(c, PR.RULES_KEY, stored_rules)
+    if parsed["facts"] or parsed["rules"]:
+        c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)",
+                  ("", now(), "user.md sync", "%d facts / %d rules" % (before_f, before_r),
+                   "%d facts / %d rules" % (len(stored_facts), len(stored_rules)), actor))
+    c.commit()
+    exported = user_md_export(c)
+    return {
+        "ok": True,
+        "path": exported["path"],
+        "parsed_facts": len(parsed["facts"]),
+        "parsed_rules": len(parsed["rules"]),
+        "total_facts": len(profile_facts(c)),
+        "total_rules": len(profile_rules(c)),
+        "identity_keys": sorted(parsed["identity"].keys()),
+    }
+
+def master_resume_path():
+    return os.path.join(RESUMES, "master.md")
+
+def load_master_resume():
+    """Return (text, path, exists, is_example) for the master CV Markdown source."""
+    mp = master_resume_path()
+    if os.path.isfile(mp):
+        with open(mp, encoding="utf-8") as f:
+            return f.read(), mp, True, False
+    ex = os.path.join(CFG.repo_dir, "resumes", "master.example.md")
+    if os.path.isfile(ex):
+        with open(ex, encoding="utf-8") as f:
+            return f.read(), ex, False, True
+    return "", mp, False, False
+
+def resumes_overview():
+    text, path, exists, is_example = load_master_resume()
+    parsed = RES.parse_master_md(text) if text else {}
+    return {
+        "resumes_dir": RESUMES,
+        "master_path": master_resume_path(),
+        "master_exists": exists,
+        "is_example": is_example,
+        "chrome_available": bool(RES.find_browser_binary()),
+        "styles": list(RES.STYLES),
+        "master_summary": {
+            "name": parsed.get("name") or "",
+            "roles": len(parsed.get("experience") or []),
+            "bullets": sum(len(r.get("bullets") or []) for r in (parsed.get("experience") or [])),
+            "projects": len(parsed.get("projects") or []),
+            "skill_groups": len(parsed.get("skills") or []),
+        },
+        "tailored": RES.list_tailored(RESUMES),
+    }
+
+def _bundle_urls(bundle):
+    if not bundle:
+        return bundle
+    out = dict(bundle)
+    for k, uk in (("pdf_file", "pdf_url"), ("html_file", "html_url"), ("md_file", "md_url"), ("txt_file", "txt_url")):
+        fn = out.get(k)
+        if fn:
+            out[uk] = "/api/resumes/file/" + quote(fn)
+    cl = out.get("cover_letter")
+    if isinstance(cl, dict):
+        cl2 = dict(cl)
+        for k, uk in (("pdf_file", "pdf_url"), ("html_file", "html_url"), ("md_file", "md_url")):
+            if cl2.get(k):
+                cl2[uk] = "/api/resumes/file/" + quote(cl2[k])
+        out["cover_letter"] = cl2
+    return out
+
+def job_resume_out(c, ref):
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    bundle = RES.load_tailored_bundle(RESUMES, ref)
+    _, mp, exists, is_example = load_master_resume()
+    if not bundle:
+        return {
+            "ref": ref,
+            "tailored": False,
+            "default_resume": j.get("resume_version") or CFG.default_resume,
+            "master_exists": exists,
+            "is_example": is_example,
+            "chrome_available": bool(RES.find_browser_binary()),
+            "styles": list(RES.STYLES),
+        }
+    out = _bundle_urls(bundle)
+    out["tailored"] = True
+    out["master_exists"] = exists
+    out["is_example"] = is_example
+    out["chrome_available"] = bool(RES.find_browser_binary())
+    out["styles"] = list(RES.STYLES)
+    return out
+
+def tailor_job_resume(c, ref, b, actor="resume-tailor"):
+    """Tailor a per-job CV from master.md (or compile edited markdown) -> .md/.txt/.html/.pdf and update job."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    b = dict(b or {})
+    master_text, _, master_exists, is_example = load_master_resume()
+    rules = profile_rules(c)
+    style = b.get("style")
+    render_pdf_flag = b.get("render_pdf", True) is not False
+
+    custom_md = b.get("markdown")
+    if isinstance(custom_md, str) and custom_md.strip():
+        tailored_md = custom_md.rstrip() + "\n"
+        master_parsed = RES.parse_master_md(master_text) if master_text else {"experience": [], "projects": [], "skills": [], "summaries": {}}
+        analysis = RES.extract_jd_keywords(j, master_parsed, profile=CFG.profile) if master_text else {}
+        guard = RES.verify_tailored_cv(tailored_md, master_text if master_exists else None, rules=rules)
+    else:
+        if not master_text:
+            raise ValueError("No master.md found at %s. Create it first via POST /api/resumes/master." % master_resume_path())
+        res = RES.tailor_resume(master_text, j, profile=CFG.profile, rules=rules, style=style)
+        tailored_md = res["markdown"]
+        analysis = res["analysis"]
+        guard = res["guard"]
+        style = res["style"]
+
+    cl = None
+    if b.get("cover_letter"):
+        cl = RES.tailor_cover_letter(master_text or tailored_md, j, profile=CFG.profile, rules=rules)
+
+    bundle = RES.save_tailored_bundle(
+        RESUMES, j, tailored_md,
+        analysis=analysis, guard=guard, style=style,
+        render_pdf_file=render_pdf_flag, cover_letter=cl,
+    )
+    patch = {}
+    if bundle.get("pdf_file"):
+        patch["resume_version"] = bundle["pdf_file"]
+    elif bundle.get("md_file"):
+        patch["resume_version"] = bundle["md_file"]
+    if bundle.get("cover_letter") and bundle["cover_letter"].get("pdf_file"):
+        patch["cover_letter"] = bundle["cover_letter"]["pdf_file"]
+    if patch:
+        patch_job(c, ref, patch, actor=actor)
+    cov = analysis.get("coverage_pct")
+    note = "Tailored resume %s (archetype=%s%s%s)." % (
+        bundle.get("pdf_file") or bundle.get("md_file"),
+        analysis.get("archetype") or "custom",
+        (", JD keyword match %s%%" % cov) if cov is not None else "",
+        ", guard warnings: %d" % len(guard.get("issues") or []) if not guard.get("ok") else "",
+    )
+    add_activity(c, ref, note, today_et().isoformat(), actor)
+    c.commit()
+    out = _bundle_urls(bundle)
+    out["tailored"] = True
+    out["markdown"] = tailored_md
+    out["is_example_master"] = is_example
+    return out
+
+def crawl_job_ats(c, ref, b, actor="ats-crawler"):
+    """Fetch live status, full JD, and form questions from official Greenhouse/Ashby/Lever public APIs."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    b = dict(b or {})
+    url = str(b.get("url") or j.get("apply_url") or j.get("posting_url") or "").strip()
+    if not url:
+        return {"ref": ref, "supported": False, "error": "Job has no apply_url or posting_url"}
+    res = ATS.fetch_posting(url, company=j.get("company"))
+    res["ref"] = ref
+    if not res.get("supported"):
+        return res
+    if res.get("live") is False:
+        add_activity(c, ref, "ATS check (%s): %s" % (res.get("ats"), res.get("closed_reason") or "not found"), today_et().isoformat(), actor)
+        if b.get("close_if_gone") and j.get("status") == "To apply":
+            patch_job(c, ref, {"status": "Closed", "closed_reason": res.get("closed_reason") or "Not accepting applications"}, actor=actor)
+            res["closed"] = True
+        c.commit()
+        return res
+    if res.get("live") is True:
+        patch = {"crawled_at": now(), "ats": res.get("ats") or j.get("ats")}
+        if res.get("jd"):
+            patch["jd"] = res["jd"]
+        if res.get("questions"):
+            patch["questions"] = res["questions"]
+        if res.get("location") and not j.get("location"):
+            patch["location"] = res["location"]
+        if res.get("remote") and not j.get("remote"):
+            patch["remote"] = res["remote"]
+        if res.get("comp") and not j.get("comp"):
+            patch["comp"] = res["comp"]
+        if res.get("employment_type") and not j.get("employment_type"):
+            patch["employment_type"] = res["employment_type"]
+        if res.get("apply_url") and not j.get("apply_url"):
+            patch["apply_url"] = res["apply_url"]
+        patch_job(c, ref, patch, actor=actor)
+        ensure_custom_answers(c, ref, force=bool(b.get("refresh_answers", True)), actor=actor)
+        add_activity(c, ref, "Crawled live %s posting (%d chars JD, %d form questions)." % (
+            res.get("ats"), len(res.get("jd") or ""), len(res.get("questions") or [])
+        ), today_et().isoformat(), actor)
+        c.commit()
+        res["questions_count"] = len(res.get("questions") or [])
+        res["jd_chars"] = len(res.get("jd") or "")
+    return res
+
+def job_packet_out(c, ref):
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    bundle = RES.load_tailored_bundle(RESUMES, ref)
+    ans_lib = [answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question")]
+    return AF.build_packet(
+        j,
+        profile=CFG.profile,
+        rules=profile_rules(c),
+        facts=profile_facts(c),
+        identity_setting=_setting(c, "identity", None),
+        answers_lib=ans_lib,
+        resume_bundle=bundle,
+        cfg=CFG,
+    )
+
+def prepare_job_full(c, ref, b, actor="auto-prep"):
+    """One-call deep prep: ATS live crawl -> tailored CV (+ optional cover letter) -> custom answers -> autofill packet."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    b = dict(b or {})
+    crawl_res = None
+    if b.get("crawl", True):
+        if b.get("force_crawl") or not (j.get("jd") and j.get("questions")):
+            crawl_res = crawl_job_ats(c, ref, {"close_if_gone": bool(b.get("close_if_gone")), "refresh_answers": False}, actor=actor)
+            if crawl_res and crawl_res.get("live") is False:
+                return {"ref": ref, "live": False, "crawl": crawl_res, "job": job_out(c, ref)}
+    ensure_custom_answers(c, ref, force=bool(b.get("force_answers", True)), actor=actor)
+    c.commit()
+    resume_res = None
+    if b.get("tailor", True):
+        resume_res = tailor_job_resume(c, ref, {
+            "style": b.get("style"),
+            "cover_letter": bool(b.get("cover_letter")),
+            "render_pdf": b.get("render_pdf", True) is not False,
+        }, actor=actor)
+    packet = job_packet_out(c, ref)
+    return {
+        "ref": ref,
+        "live": True,
+        "crawl": crawl_res,
+        "resume": resume_res,
+        "packet": packet,
+        "job": job_out(c, ref),
+    }
+
+
 def patch_job(c, ref, body, actor="web"):
     row = c.execute("SELECT data FROM jobs WHERE ref=?", (ref,)).fetchone()
     if not row:
@@ -1247,6 +1553,40 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, lookup(c, q))
         if p == "/api/profile":
             return self.send(200, profile_out(c))
+        if p == "/api/user.md":
+            if os.path.isfile(USER_MD):
+                with open(USER_MD, encoding="utf-8") as _f:
+                    return self.send(200, _f.read(), "text/markdown; charset=utf-8")
+            return self.send(200, user_md_render(c), "text/markdown; charset=utf-8")
+        if p == "/api/resumes":
+            return self.send(200, resumes_overview())
+        if p == "/api/resumes/master":
+            text, path, exists, is_example = load_master_resume()
+            return self.send(200, {"path": path, "exists": exists, "is_example": is_example, "markdown": text})
+        m = re.match(r"^/api/resumes/file/([A-Za-z0-9][A-Za-z0-9._\-]{0,160})$", p)
+        if m:
+            fn = m.group(1)
+            base = os.path.normpath(os.path.join(RESUMES, "tailored"))
+            fp = os.path.normpath(os.path.join(base, fn))
+            ext = os.path.splitext(fn)[1].lower()
+            if fp.startswith(base + os.sep) and ext in (".pdf", ".html", ".md", ".txt") and os.path.isfile(fp):
+                ct = {
+                    ".pdf": "application/pdf",
+                    ".html": "text/html; charset=utf-8",
+                    ".md": "text/markdown; charset=utf-8",
+                    ".txt": "text/plain; charset=utf-8",
+                }[ext]
+                with open(fp, "rb") as _f:
+                    return self.send(200, _f.read(), ct)
+            return self.send(404, {"error": "resume file not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume$", p)
+        if m:
+            r = job_resume_out(c, m.group(1))
+            return self.send(200, r) if r else self.send(404, {"error": "not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/packet$", p)
+        if m:
+            r = job_packet_out(c, m.group(1))
+            return self.send(200, r) if r else self.send(404, {"error": "not found"})
         if p == "/api/skills":
             return self.send(200, {"skills": SK.list_skills(CFG.repo_dir), "dir": SK.SKILLS_DIR.replace(os.sep, "/")})
         if p == "/api/progress":
@@ -1415,6 +1755,7 @@ class H(BaseHTTPRequestHandler):
             _set_setting(c, PR.FACTS_KEY, PR.upsert_fact(_setting(c, PR.FACTS_KEY, []), fact))
             c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "profile fact", "", str(fact.get("q") or fact.get("question") or "")[:2000], actor))
             c.commit()
+            _maybe_refresh_user_md(c)
             return self.send(201, {"facts": profile_facts(c)})
         if p == "/api/profile/rules" and method == "POST":
             rule = dict(b)
@@ -1422,7 +1763,33 @@ class H(BaseHTTPRequestHandler):
             _set_setting(c, PR.RULES_KEY, PR.add_rule(_setting(c, PR.RULES_KEY, []), rule))
             c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "profile rule", "", str(rule.get("rule") or "")[:2000], actor))
             c.commit()
+            _maybe_refresh_user_md(c)
             return self.send(201, {"rules": profile_rules(c)})
+        if p == "/api/user.md/export" and method == "POST":
+            return self.send(200, user_md_export(c))
+        if p == "/api/user.md/sync" and method == "POST":
+            return self.send(200, user_md_sync(c, b, actor=actor))
+        if p == "/api/resumes/master" and method == "POST":
+            md_text = b.get("markdown")
+            if not isinstance(md_text, str) or not md_text.strip():
+                raise ValueError('expected {"markdown": "..."}')
+            mp = master_resume_path()
+            UMD.write_atomic(mp, md_text.rstrip() + "\n")
+            c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "master.md", "", "%d bytes" % len(md_text), actor))
+            c.commit()
+            return self.send(200, resumes_overview())
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume/tailor$", p)
+        if m and method == "POST":
+            r = tailor_job_resume(c, m.group(1), b, actor=actor)
+            return self.send(200, r) if r else self.send(404, {"error": "not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/crawl$", p)
+        if m and method == "POST":
+            r = crawl_job_ats(c, m.group(1), b, actor=actor)
+            return self.send(200, r) if r else self.send(404, {"error": "not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/prepare$", p)
+        if m and method == "POST":
+            r = prepare_job_full(c, m.group(1), b, actor=actor)
+            return self.send(200, r) if r else self.send(404, {"error": "not found"})
         if p == "/api/settings" and method in ("POST", "PATCH"):
             for k, v in b.items():
                 c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))

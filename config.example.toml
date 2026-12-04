@@ -19,6 +19,8 @@ bind = "127.0.0.1"
 # data_dir = "./data"   # keep this on a LOCAL disk, not a network share
 # db_file = "njc.db"     # keep an existing name, for example "jcc.db"
 # markdown_dir = "./data/markdown"   # where "Write Markdown files" puts one .md per role
+# resumes_dir = "./data/resumes"     # master.md and per-job tailored CVs (.md, .txt, .html, .pdf)
+# user_md_path = "./data/user.md"    # plain-text candidate dossier synced with profile rules & facts
 # profile_path = "./profile.json"
 # seed_path = "./seed/example_seed.json"   # "none" turns seeding off
 

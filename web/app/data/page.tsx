@@ -10,7 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { api, refreshAll } from "@/lib/api"
+import { api, refreshAll, useResumes } from "@/lib/api"
 
 function ImportJson() {
   const [text, setText] = React.useState("")
@@ -120,6 +120,118 @@ function Markdown() {
   )
 }
 
+function PlainTextFiles() {
+  const { data: resumes } = useResumes()
+  const [busy, setBusy] = React.useState<string | null>(null)
+  const [masterOpen, setMasterOpen] = React.useState(false)
+  const [masterMd, setMasterMd] = React.useState("")
+  const [userNote, setUserNote] = React.useState("")
+
+  const exportUserMd = async () => {
+    setBusy("export-user")
+    try {
+      const r = await api<{ path: string; facts: number; rules: number }>("/api/user.md/export", { method: "POST", body: {} })
+      setUserNote(`Wrote ${r.path} (${r.facts} facts, ${r.rules} rules)`)
+      toast("Exported user.md")
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const syncUserMd = async () => {
+    setBusy("sync-user")
+    try {
+      const r = await api<{ ok?: boolean; error?: string; total_facts?: number; total_rules?: number }>("/api/user.md/sync", {
+        method: "POST",
+        body: {},
+      })
+      if (r.ok === false) {
+        toast.error(r.error || "Sync failed")
+      } else {
+        setUserNote(`Synced user.md (${r.total_facts} facts, ${r.total_rules} rules)`)
+        toast("Synced user.md")
+        await refreshAll()
+      }
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const openMaster = async () => {
+    if (masterOpen) {
+      setMasterOpen(false)
+      return
+    }
+    setBusy("load-master")
+    try {
+      const r = await api<{ markdown: string }>("/api/resumes/master")
+      setMasterMd(r.markdown || "")
+      setMasterOpen(true)
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const saveMaster = async () => {
+    setBusy("save-master")
+    try {
+      await api("/api/resumes/master", { method: "POST", body: { markdown: masterMd } })
+      toast("Saved master.md")
+      await refreshAll()
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" onClick={exportUserMd} disabled={!!busy}>
+          Export user.md
+        </Button>
+        <Button variant="outline" onClick={syncUserMd} disabled={!!busy}>
+          Sync user.md → DB
+        </Button>
+        <Button asChild variant="outline">
+          <a href="/api/user.md" target="_blank" rel="noopener noreferrer">
+            View user.md ↗
+          </a>
+        </Button>
+        <Button variant="outline" onClick={openMaster} disabled={!!busy}>
+          {masterOpen ? "Hide master.md" : "Edit master.md"}
+        </Button>
+      </div>
+      {userNote && <p className="font-mono text-xs text-success">{userNote}</p>}
+      {resumes && (
+        <p className="text-sm text-muted-foreground">
+          Master CV:{" "}
+          <code className="font-mono text-xs text-success">{resumes.master_path}</code>{" "}
+          ({resumes.master_exists ? `${resumes.master_summary.roles} roles, ${resumes.master_summary.bullets} bullets` : "using example template"}) ·{" "}
+          {resumes.tailored.length} tailored CV{resumes.tailored.length === 1 ? "" : "s"} · PDF engine:{" "}
+          {resumes.chrome_available ? "ready" : "Chrome/Chromium not found"}
+        </p>
+      )}
+      {masterOpen && (
+        <div className="flex flex-col gap-2">
+          <Textarea
+            aria-label="Master resume Markdown"
+            value={masterMd}
+            onChange={(e) => setMasterMd(e.target.value)}
+            className="h-80 overflow-y-auto font-mono text-xs"
+          />
+          <Button variant="outline" className="self-start" onClick={saveMaster} disabled={!!busy || !masterMd.trim()}>
+            {busy === "save-master" ? "Saving…" : "Save master.md"}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 const C = ({ children }: { children: React.ReactNode }) => <code className="font-mono text-xs text-success">{children}</code>
 
 const API_ROWS: [React.ReactNode, React.ReactNode][] = [
@@ -201,6 +313,31 @@ const API_ROWS: [React.ReactNode, React.ReactNode][] = [
   [<C key="c">POST /api/company-skips</C>, <>Pause a company (<C>{'{"company":"Acme","until":"2026-12-18"}'}</C>). <C>until</C> is optional.</>],
   [<C key="c">POST /api/company-skips/resume</C>, "Clear a manual company skip"],
   [<C key="c">POST /api/company-apply-limits</C>, <>Add or update one company cap, or replace the table with <C>{'{"limits":[…]}'}</C></>],
+  [
+    <C key="c">GET /api/user.md</C>,
+    <>
+      Plain-text candidate dossier (identity, fit, rules, confirmed facts). <C>POST /api/user.md/export</C> writes{" "}
+      <C>data/user.md</C>; <C>POST /api/user.md/sync</C> merges edits back into the app
+    </>,
+  ],
+  [
+    <C key="c">GET /api/resumes</C>,
+    <>
+      Master CV overview and tailored CV list. <C>GET|POST /api/resumes/master</C> reads or saves <C>master.md</C>;{" "}
+      <C>POST /api/jobs/J-001/resume/tailor</C> generates per-job <C>.md/.txt/.html/.pdf</C>
+    </>,
+  ],
+  [
+    <C key="c">POST /api/jobs/J-001/crawl</C>,
+    "Fetch live status, full JD, and exact form questions from official Greenhouse, Ashby or Lever public APIs",
+  ],
+  [
+    <C key="c">GET /api/jobs/J-001/packet</C>,
+    <>
+      Complete rule-checked autofill packet (identity, tailored PDF path, mapped fields, missing facts, human gates).{" "}
+      <C>POST /api/jobs/J-001/prepare</C> runs crawl + tailor + answers + packet in one call
+    </>,
+  ],
 ]
 
 export default function Page() {
@@ -223,6 +360,18 @@ export default function Page() {
               <Button asChild variant="outline">
                 <a href="/api/export.json">Download JSON (everything)</a>
               </Button>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader>
+              <CardTitle>Plain-text dossier &amp; Master CV</CardTitle>
+              <CardDescription>
+                Keep your identity, rules, confirmed facts (<code className="font-mono text-xs">user.md</code>) and master resume (
+                <code className="font-mono text-xs">master.md</code>) as plain text files that agents tailor per job.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <PlainTextFiles />
             </CardContent>
           </Card>
           <Card>

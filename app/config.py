@@ -18,7 +18,7 @@ import sys
 import datetime
 from urllib.parse import urlparse
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 APP_NAME_DEFAULT = "NixNet Job Command"
 BRAND_DEFAULT = "nixfred"
 
@@ -280,6 +280,14 @@ class Config:
         # Where "export to Markdown" writes one file per role. Inside the data directory unless you name a folder.
         self.markdown_dir = os.path.expanduser(
             os.environ.get("NJC_MARKDOWN_DIR") or g("markdown_dir") or os.path.join(self.data_dir, "markdown")
+        )
+        # Where master.md and per-job tailored resumes (.md, .txt, .html, .pdf) live.
+        self.resumes_dir = os.path.expanduser(
+            os.environ.get("NJC_RESUMES_DIR") or g("resumes_dir") or os.path.join(self.data_dir, "resumes")
+        )
+        # Plain-text candidate dossier synced with profile.json, confirmed facts and standing rules.
+        self.user_md_path = os.path.expanduser(
+            os.environ.get("NJC_USER_MD") or g("user_md_path") or os.path.join(self.data_dir, "user.md")
         )
         seed_default = os.path.join(root, "seed", "example_seed.json")
         seed_raw = (

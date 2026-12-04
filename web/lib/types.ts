@@ -250,3 +250,101 @@ export interface Progress {
   days: { date: string; count: number; cumulative: number }[]
   unmapped_extras: unknown[]
 }
+
+// GET /api/jobs/:ref/resume and POST /api/jobs/:ref/resume/tailor
+export interface ResumeAnalysis {
+  archetype?: string
+  matched?: string[]
+  missing?: string[]
+  coverage_pct?: number
+}
+
+export interface ResumeGuard {
+  ok: boolean
+  issues: string[]
+}
+
+export interface JobResumeInfo {
+  ref: string
+  tailored: boolean
+  default_resume?: string
+  master_exists?: boolean
+  is_example?: boolean
+  chrome_available?: boolean
+  styles?: string[]
+  style?: string
+  stem?: string
+  md_file?: string | null
+  txt_file?: string | null
+  html_file?: string | null
+  pdf_file?: string | null
+  md_path?: string | null
+  pdf_path?: string | null
+  pdf_url?: string | null
+  html_url?: string | null
+  md_url?: string | null
+  txt_url?: string | null
+  markdown?: string
+  analysis?: ResumeAnalysis
+  guard?: ResumeGuard
+  updated_at?: string
+  cover_letter?: {
+    md_file?: string | null
+    html_file?: string | null
+    pdf_file?: string | null
+    pdf_path?: string | null
+    pdf_url?: string | null
+    html_url?: string | null
+    text?: string
+  } | null
+}
+
+// GET /api/jobs/:ref/packet
+export interface MissingFact {
+  label: string
+  type?: string
+  options?: string[]
+  suggested?: string
+  reason?: string
+}
+
+export interface ApplicationPacket {
+  ref: string
+  company: string
+  role: string
+  ats?: string | null
+  apply_url: string
+  missing_facts: MissingFact[]
+  human_gates: { kind: string; label: string; reason: string }[]
+  rule_warnings: { label: string; hits: unknown[] }[]
+  readiness: {
+    score: number
+    has_jd: boolean
+    has_questions: boolean
+    has_tailored_resume: boolean
+    has_custom_answers: boolean
+    resolved_required: number
+    total_required: number
+    missing_count: number
+    rule_warnings: number
+    ready_for_autofill: boolean
+  }
+}
+
+// GET /api/resumes
+export interface ResumesOverview {
+  resumes_dir: string
+  master_path: string
+  master_exists: boolean
+  is_example: boolean
+  chrome_available: boolean
+  styles: string[]
+  master_summary: {
+    name: string
+    roles: number
+    bullets: number
+    projects: number
+    skill_groups: number
+  }
+  tailored: JobResumeInfo[]
+}

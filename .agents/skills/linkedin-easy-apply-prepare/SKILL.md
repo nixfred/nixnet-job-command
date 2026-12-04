@@ -47,7 +47,7 @@ Add the role first, so the work is recorded even if the form is abandoned: `POST
 Open the job page and start Easy Apply. The dialog is a modal: read the modal, not the page behind it. The usual order:
 
 1. **Contact info**: check email, phone country code and number against the profile, and correct them.
-2. **Resume**: the selected file must be the one the profile names. If it is not listed, upload it through the modal's file input.
+2. **Resume**: if `GET /api/resumes` shows `master_exists: true`, tailor a per-job PDF first via `POST /api/jobs/<ref>/resume/tailor` (grounded strictly in `master.md` and checked by `guard.ok`) and upload that tailored PDF through the modal's file input; otherwise select or upload `default_resume`. Confirm the uploaded file name shown.
 3. **Mark as top choice**: leave it unticked.
 4. **Additional questions**: LinkedIn prefills answers saved from earlier forms. Check every one against the profile. Answer only from the profile's facts, and keep a list of each question you cannot answer from a source.
 5. **Review**: stop here.

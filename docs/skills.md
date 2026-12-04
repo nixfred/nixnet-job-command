@@ -46,15 +46,18 @@ These fill the form and stop on the final review page. You read it, and you clic
 
 | Skill | Say | What you get | Needs |
 |---|---|---|---|
-| `job-pick-and-prepare` | "Prepare my next application" | The strongest role in your queue, its form filled and checked, left at review | Browser |
-| `linkedin-easy-apply-prepare` | "Find and prepare a LinkedIn Easy Apply" | A fresh Easy Apply role tracked and its form filled, left at review | Browser, signed in |
+| `job-pick-and-prepare` | "Prepare my next application" | The strongest role in your queue, its CV tailored from `master.md`, its form filled and checked, left at review | Browser |
+| `job-tailor-resume-prepare` | "Tailor my resume for J-001" | A role-specific Markdown CV, plain-text CV and ATS-clean PDF built strictly from `master.md` and checked against your rules | Nothing extra (Chrome/Chromium for PDF) |
+| `job-batch-prepare` | "Batch-prepare my top 5 applications" | Live ATS checks, form crawls, per-job tailored PDFs, custom answers, and one consolidated missing-facts interview across the top N roles | Browser optional (for form fill) |
+| `linkedin-easy-apply-prepare` | "Find and prepare a LinkedIn Easy Apply" | A fresh Easy Apply role tracked, CV tailored, and its form filled, left at review | Browser, signed in |
 
-When a form asks something your profile does not answer, the agent asks you, and saves a reusable answer as a confirmed fact so it does not ask twice. After you submit, tell the agent, or let `job-email-tracker` find the receipt: a role is marked Applied on the site's own confirmation, not because a form was filled.
+When a form asks something your profile does not answer, the agent asks you, and saves a reusable answer as a confirmed fact (and updates `data/user.md`) so it does not ask twice. After you submit, tell the agent, or let `job-email-tracker` find the receipt: a role is marked Applied on the site's own confirmation, not because a form was filled.
 
 ## Tools
 
 | Skill | What it is |
 |---|---|
+| `job-sync-markdown` | Keeps `data/user.md`, `data/resumes/master.md`, and per-role `.md` files synced with the local database. |
 | `porch-mail` | Porch Mail's own guide for agents. `job-email-tracker` uses it; you can also ask the agent to search or triage mail directly. It cannot send. |
 
 ## What no skill does
