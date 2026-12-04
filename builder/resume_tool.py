@@ -49,7 +49,7 @@ def api_call(base, path, method="GET", body=None, actor="resume-tool", timeout=1
         raise SystemExit("Could not reach app at %s (%s). Is it running?" % (base, e.reason))
 
 
-def llm_refine_markdown(llm_url, model, master_md, draft_md, job, rules, api_key="", timeout=120):
+def llm_refine_markdown(llm_url, model, master_md, draft_md, job, rules, api_key="", effort="", timeout=120):
     """Optionally ask a local/OpenAI-compatible LLM to sharpen the summary and bullet emphasis.
 
     Strict grounding: every employer, title, date, metric, and skill must come verbatim
@@ -90,12 +90,14 @@ def llm_refine_markdown(llm_url, model, master_md, draft_md, job, rules, api_key
     payload = {
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
     }
+    if effort:
+        payload["reasoning_effort"] = effort
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
@@ -114,7 +116,7 @@ def llm_refine_markdown(llm_url, model, master_md, draft_md, job, rules, api_key
     return msg + "\n", "ok"
 
 
-def tailor_one(base, ref, style=None, cover_letter=False, llm_url="", llm_model="", api_key="", render_pdf=True):
+def tailor_one(base, ref, style=None, cover_letter=False, llm_url="", llm_model="", api_key="", llm_effort="", render_pdf=True):
     body = {"style": style, "cover_letter": cover_letter, "render_pdf": render_pdf}
     if llm_url and llm_model:
         # First get deterministic baseline + master + profile rules, refine via LLM, verify strictly, then compile.
@@ -129,6 +131,7 @@ def tailor_one(base, ref, style=None, cover_letter=False, llm_url="", llm_model=
             job,
             prof_info.get("rules") or [],
             api_key=api_key,
+            effort=llm_effort,
         )
         if refined:
             guard = RES.verify_tailored_cv(refined, master_info.get("markdown") or "", rules=prof_info.get("rules") or [])
@@ -170,6 +173,7 @@ def main():
     t.add_argument("--llm-url", default=os.environ.get("NJC_LLM_URL") or "")
     t.add_argument("--llm-model", default=os.environ.get("NJC_LLM_MODEL") or "")
     t.add_argument("--llm-key", default=os.environ.get("NJC_LLM_KEY") or "")
+    t.add_argument("--llm-effort", default=os.environ.get("NJC_LLM_EFFORT") or "")
 
     rb = sub.add_parser("rebuild", help="compile an edited tailored .md file into PDF and register on the job")
     rb.add_argument("ref")
@@ -189,6 +193,7 @@ def main():
     bt.add_argument("--llm-url", default=os.environ.get("NJC_LLM_URL") or "")
     bt.add_argument("--llm-model", default=os.environ.get("NJC_LLM_MODEL") or "")
     bt.add_argument("--llm-key", default=os.environ.get("NJC_LLM_KEY") or "")
+    bt.add_argument("--llm-effort", default=os.environ.get("NJC_LLM_EFFORT") or "")
 
     args = p.parse_args()
     if args.cmd == "render":
@@ -216,7 +221,7 @@ def main():
 
     if args.cmd == "tailor":
         tailor_one(args.url, args.ref, style=args.style, cover_letter=args.cover_letter,
-                   llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key, render_pdf=not args.no_pdf)
+                   llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key, llm_effort=args.llm_effort, render_pdf=not args.no_pdf)
         return
 
     if args.cmd == "batch":
@@ -225,7 +230,7 @@ def main():
         print("Tailoring %d roles from %s..." % (len(queue), args.url))
         for j in queue:
             tailor_one(args.url, j["ref"], style=args.style, cover_letter=args.cover_letter,
-                       llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key)
+                       llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key, llm_effort=args.llm_effort)
 
 
 if __name__ == "__main__":
