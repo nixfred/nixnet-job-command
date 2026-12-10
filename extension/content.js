@@ -244,6 +244,35 @@
     return null;
   }
 
+  function sanitizeFieldValue(val, label, name) {
+    let s = String(val || "").trim();
+    if (!s) return s;
+    const hint = `${label || ""} ${name || ""}`.toLowerCase();
+    if (hint.includes("linkedin") || /linkedin\.com\/in\//i.test(s)) {
+      const m = s.match(/^(https?:\/\/(?:www\.)?linkedin\.com\/in\/)([a-z0-9_-]{4,})\2\/?$/i);
+      if (m) s = m[1] + m[2];
+    }
+    if (hint.includes("website") || hint.includes("blog") || hint.includes("portfolio") || /\/ai\/?$/i.test(s)) {
+      s = s.replace(/^(https?:\/\/[^/]+)\/ai\/?$/i, "$1");
+    }
+    return s;
+  }
+
+  function isOpenEndedCandidate(label, ftype, isCombo) {
+    if (isCombo) return false;
+    const lab = cleanLabel(label);
+    if (!lab || lab.length < 8) return false;
+    if (VOLUNTARY_EEO_RE.test(lab) || CONSENT_RE.test(lab)) return false;
+    const skipFactRe = /^(first|last|middle|full|legal|preferred)\s*(first\s*)?name\b|\blegal\s+name\b|\bemail\b|\bphone\b|\bmobile\b|\baddress\b|\bcity\b|\bstate\b|\bzip\b|\bpostal\b|^\s*country(\s+of\s+residence)?\s*$|\blocation\b|\blinkedin(\s+(profile|url))?\b|\bgithub(\s+(profile|url))?\b|\bwebsite(\s+url)?\b|authori[sz]ed\s+to\s+work|(visa|immigration|work)\s+sponsor|\bsponsorship\b|over\s+(the\s+age\s+of\s+)?18|salary|compensation|notice\s+period|start\s+date|relocat|\btravel\b|clearance|how\s+did\s+you\s+hear|referr(er|al)\s+name|current\s+company/i;
+    if (skipFactRe.test(lab)) {
+      if (!(ftype === "textarea" && /walk\s+through|use\s+case|challenge|tech\s+stack|explain|describe|why\s+/i.test(lab))) {
+        return false;
+      }
+    }
+    if (ftype === "textarea") return true;
+    return /\bwhy\b|explain|describe|tell\s+us|walk\s+through|share\s+a|what\s+was|how\s+did\s+you|what\s+(excites|interests)|project|challenge|tech\s+stack|interacted|clients?|customers?|propose\s+solutions?|experience\s+with|built|shipped|proud|additional\s+info|anything\s+else|motivation|technical\s+talk|recording|demo/i.test(lab);
+  }
+
   function resolveFieldPlan(label, name, ftype, packet) {
     const lab = cleanLabel(label);
     const nm = String(name || "").trim();
@@ -257,8 +286,8 @@
     const nLab = norm(lab);
     // 1. Pre-computed server field_plan (Greenhouse / Ashby / Lever / Workable)
     for (const fp of packet.field_plan || []) {
-      if (nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase()) return fp;
-      if (nLab && fp.label && norm(fp.label) === nLab) return fp;
+      if (nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase() && fp.value) return fp;
+      if (nLab && fp.label && norm(fp.label) === nLab && fp.value) return fp;
     }
 
     // 2. Identity match (legal vs preferred already decided by server packet!)
@@ -268,11 +297,16 @@
     const guardSkipId = /authori[sz]|eligib|sponsor|visa|citizen|sanction|worked\s+for|previous|hear\s+about|why\s+/i.test(labLow);
     if (!guardSkipId) {
       if (/passport\s+country/i.test(labLow) && id.country) return { action: "fill", value: id.country, source: "identity:country" };
+      // Combined "LinkedIn profile, personal website or blog" -> prefer main website
+      if (/linkedin.*(website|blog|portfolio)|(website|blog|portfolio).*linkedin/i.test(labLow)) {
+        const w = id.website || id.portfolio || id.linkedin;
+        if (w) return { action: "fill", value: w, source: "identity:website" };
+      }
       const idChecks = [
+        [/\blegal\s*(full\s*)?name\b|^legal_name$/i, "legal_name"],
         [/\bpreferred\s*(first\s*)?name\b|^preferred_name$/i, "preferred_name"],
         [/\bfirst\s*name\b|^first_name$|^firstname$|legalname.*firstname/i, "first_name"],
         [/\blast\s*name\b|\bsurname\b|\bfamily\s*name\b|^last_name$|^lastname$|legalname.*lastname/i, "last_name"],
-        [/\blegal\s*name\b/i, "legal_name"],
         [/^(full\s*)?name$|^name$|^_systemfield_name$/i, "full_name"],
         [/\bemail\b|^_systemfield_email$/i, "email"],
         [/\bphone\b|\bmobile\b|\btelephone\b|^_systemfield_phone$/i, "phone"],
@@ -299,9 +333,18 @@
       return { action: "fill", value: packet.cover_letter.text, source: "cover_letter_text" };
     }
 
-    // 4. Job answers -> confirmed facts -> topic shortcuts -> clean answer library -> custom answers
+    // 4. Job answers (including AI-drafted!) -> confirmed facts -> topic shortcuts -> clean answer library -> custom answers
     for (const a of packet.job_answers || []) {
-      if (a.a && norm(a.q) === nLab) return { action: "fill", value: a.a, source: "job_answer", needs_review: Boolean(a.needs_review) };
+      const aq = norm(a.q);
+      if (a.a && (aq === nLab || (nLab.length > 12 && aq && (aq.includes(nLab) || nLab.includes(aq))))) {
+        return { action: "fill", value: a.a, source: a.ai_drafted ? "ai_draft" : "job_answer", needs_review: Boolean(a.needs_review), ai_drafted: Boolean(a.ai_drafted) };
+      }
+    }
+    if (/why\s+.*(work\s+(here|at|with|for)|interested\s+in|join|this\s+(company|role)|us\b)/i.test(labLow)) {
+      const whyAns = (packet.job_answers || []).find((a) => a.a && /why\s+.*(work|join|interested|company|us\b)/i.test(a.q || ""));
+      if (whyAns) {
+        return { action: "fill", value: whyAns.a, source: whyAns.ai_drafted ? "ai_draft" : "job_answer", needs_review: Boolean(whyAns.needs_review), ai_drafted: Boolean(whyAns.ai_drafted) };
+      }
     }
     for (const f of packet.facts || []) {
       if (f.a && norm(f.q) === nLab) return { action: "fill", value: f.a, source: "fact:" + f.q };
@@ -310,7 +353,7 @@
     const topics = [
       [/currently\s+in\s+full-?time\s+education|currently\s+enrolled|\bstudent\b/i, "full-time education"],
       [/authori[sz]ed\s+to\s+work|eligib\w*\s+to\s+work|legally\s+eligib|work\s+authorization|right\s+to\s+work/i, "authorized to work"],
-      [/visa\s+sponsor|need\s+sponsorship|require\s+sponsorship|\bsponsorship\b/i, "visa sponsorship"],
+      [/(visa|immigration|work)\s+sponsor|need\s+.*sponsorship|require\s+.*sponsorship|\bsponsorship\b/i, "sponsorship"],
       [/over\s+(the\s+age\s+of\s+)?18|at\s+least\s+18/i, "over the age of 18"],
       [/notice\s+period/i, "notice period"],
       [/when\s+can\s+you\s+start|start\s+date|earliest\s+start|available\s+to\s+start/i, "when can you start"],
@@ -328,7 +371,7 @@
         if (hitF) return { action: "fill", value: hitF.a, source: "fact:" + hitF.q };
         const hitL = (packet.answers_lib || []).find((a) => a.answer && norm(a.question).includes(target));
         if (hitL) return { action: "fill", value: hitL.answer, source: "answer_library:" + (hitL.id || hitL.question) };
-        if (target === "how did you hear") return { action: "fill", value: "Company careers page", source: "default:source" };
+        if (target === "how did you hear") return { action: "fill", value: "LinkedIn", source: "default:source" };
         if (target === "full-time education") return { action: "unmatched", value: "", source: "none" };
       }
     }
@@ -417,16 +460,19 @@
       }
       if (setter) setter.call(el, v);
       else el.value = v;
-      try {
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, data: v, inputType: "insertText" }));
-      } catch {
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      }
+      // Dispatch standard Event("input") rather than InputEvent(insertText, data=v) so custom URL/React handlers never append onto prefilled text!
+      el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       el.dispatchEvent(new Event("blur", { bubbles: true }));
     };
 
-    // Attempt 1: Native prototype setter + _valueTracker reset + InputEvent
+    // Always wipe any stale/parser-prefilled value first (prevents doubled slugs like linkedin.com/in/handlehandle)
+    if (el.value) {
+      applyVal("");
+      await sleep(30);
+    }
+
+    // Attempt 1: Native prototype setter + _valueTracker reset + standard input event
     applyVal(val);
     await sleep(60);
     if (normalizeForCompare(el.value, inputType) === normalizeForCompare(val, inputType)) {
@@ -447,19 +493,53 @@
     return { ok: false, error: `Readback mismatch (got '${String(el.value || "").slice(0, 40)}')` };
   }
 
-  // React-Select / ARIA combobox handler (Greenhouse, Ashby, Lever, Radix)
+  // React-Select v5 / ARIA combobox handler (Greenhouse, Ashby, Lever, Radix)
   async function fillCombobox(inputEl, targetValue) {
     const container =
-      inputEl.closest('[class*="select__control"], [class*="-container"], [role="combobox"], .ashby-application-form-field-entry, .field') ||
+      inputEl.closest('[class*="select__control"], [class*="select-shell"], [class*="-container"], [role="combobox"], .ashby-application-form-field-entry, .field') ||
       inputEl.parentElement;
     if (!container) return { ok: false, error: "Combobox container not found" };
 
-    const control = container.querySelector('[class*="-control"]') || container;
-    control.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    const findVisibleOptions = () => {
+      const listId = inputEl.getAttribute("aria-controls") || inputEl.getAttribute("aria-owns");
+      if (listId) {
+        const listEl = document.getElementById(listId);
+        if (listEl) {
+          const direct = Array.from(listEl.querySelectorAll('[role="option"], [class*="-option"], [class*="select__option"], li')).filter(isVisible);
+          if (direct.length) return direct;
+        }
+      }
+      return queryAllDeep(document, '[role="option"], [class*="-option"], [class*="select__option"], ul[role="listbox"] li').filter(isVisible);
+    };
+
+    const clickOption = async (optEl, label) => {
+      optEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+      optEl.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      optEl.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      optEl.click();
+      await sleep(140);
+      return { ok: true, method: "combobox", selected: label };
+    };
+
+    // Open menu via control pointer/mouse sequence (handles Greenhouse React-Select v5 portals cleanly)
+    const control = container.querySelector('[class*="select__control"], [class*="-control"], button[aria-label*="Toggle"]') || container;
+    control.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    control.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    control.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
     control.click();
     inputEl.focus();
-    await sleep(120);
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    await sleep(220);
 
+    // First pass: pick directly from open menu BEFORE typing (avoids filtering bugs on Yes/No dropdowns!)
+    let optEls = findVisibleOptions();
+    let opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: String(idx), el }));
+    let hit = matchOption(targetValue, opts);
+    if (hit && hit.el) {
+      return await clickOption(hit.el, hit.label);
+    }
+
+    // Second pass: type filter query for searchable / async comboboxes (e.g. Location / Country)
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
     const tracker = inputEl._valueTracker;
     if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
@@ -468,18 +548,14 @@
     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
     inputEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     inputEl.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowDown", bubbles: true }));
-    await sleep(320);
+    await sleep(360);
 
-    const optEls = queryAllDeep(document, '[role="option"], [class*="-option"], [class*="select__option"], ul[role="listbox"] li').filter(isVisible);
-    const opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: String(idx), el }));
-    const hit = matchOption(targetValue, opts);
+    optEls = findVisibleOptions();
+    opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: String(idx), el }));
+    hit = matchOption(targetValue, opts);
     if (hit && hit.el) {
-      hit.el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
-      hit.el.click();
-      await sleep(120);
-      return { ok: true, method: "combobox", selected: hit.label };
+      return await clickOption(hit.el, hit.label);
     }
-    // Close dropdown cleanly if no match
     inputEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     return { ok: false, error: `No matching combobox option for '${targetValue}' (${opts.length} options visible)` };
   }
@@ -809,12 +885,60 @@
       }
     }
 
-    // STEP 2: Fill text, email, tel, url, number, textarea, and React-Select comboboxes
+    // STEP 2A: Live DOM AI Pre-Scan for open-ended questions (including "Why <Company>?", client/project essays)
     const textControls = queryAllDeep(
       root,
       'input:not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]), textarea'
     ).filter(isVisible);
 
+    const openEndedMissing = [];
+    for (const el of textControls) {
+      const label = getFieldLabel(el);
+      const name = el.getAttribute("name") || el.id || "";
+      const tag = el.tagName.toLowerCase();
+      const itype = tag === "textarea" ? "textarea" : (el.getAttribute("type") || "text").toLowerCase();
+      const isCombo =
+        el.getAttribute("role") === "combobox" ||
+        el.getAttribute("aria-autocomplete") === "list" ||
+        /^react-select-/.test(el.id || "");
+      if (!isOpenEndedCandidate(label, itype, isCombo)) continue;
+      const curPlan = resolveFieldPlan(label, name, itype, packet);
+      const hasStrongAnswer = Boolean(
+        curPlan &&
+          curPlan.value &&
+          (curPlan.source === "job_answer" || curPlan.source === "ai_draft" || String(curPlan.source || "").startsWith("fact:"))
+      );
+      if (!hasStrongAnswer) {
+        openEndedMissing.push({ label: cleanLabel(label), type: itype, required: isFieldRequired(el) });
+      }
+    }
+
+    if (openEndedMissing.length && serverUrl) {
+      renderHud({
+        ref,
+        status: "ok",
+        badge: "AI DRAFTING",
+        message: `Pre-scanning ${openEndedMissing.length} open-ended question${openEndedMissing.length === 1 ? "" : "s"} with grounded AI from your CV…`,
+        uploaded,
+        opHint,
+        jccJobUrl,
+      });
+      const aiRes = await sendBg({
+        type: "DRAFT_OPEN_QUESTIONS",
+        ref,
+        serverUrl,
+        questions: openEndedMissing,
+      });
+      if (aiRes && aiRes.ok && aiRes.result) {
+        if (aiRes.result.packet) {
+          Object.assign(packet, aiRes.result.packet);
+        } else if (Array.isArray(aiRes.result.answers)) {
+          packet.job_answers = aiRes.result.answers;
+        }
+      }
+    }
+
+    // STEP 2B: Fill text, email, tel, url, number, textarea, and React-Select comboboxes
     for (const el of textControls) {
       const label = getFieldLabel(el);
       const name = el.getAttribute("name") || el.id || "";
@@ -836,7 +960,8 @@
         humanGates.push({ kind: "consent", label: label || name });
         continue;
       }
-      if (!plan.value || !String(plan.value).trim()) {
+      const cleanVal = sanitizeFieldValue(plan.value, label, name);
+      if (!cleanVal) {
         if (required && !String(el.value || "").trim()) {
           highlightGate(el, "#a78bfa", "Missing confirmed fact");
           unmatchedRequired.push({ label: label || name, name, type: itype });
@@ -845,7 +970,7 @@
         }
         continue;
       }
-      const ruleHit = violatesRules(plan.value, packet.rules);
+      const ruleHit = violatesRules(cleanVal, packet.rules);
       if (ruleHit) {
         highlightGate(el, "#ff4d6d", "Blocked by standing profile rule: " + ruleHit);
         failed.push({ label: label || name, error: "Blocked by profile rule: " + ruleHit });
@@ -853,7 +978,7 @@
       }
 
       if (isCombo) {
-        const res = await fillCombobox(el, plan.value);
+        const res = await fillCombobox(el, cleanVal);
         if (res.ok) {
           filled.push({ label: label || name, source: plan.source, method: res.method, value: res.selected });
         } else {
@@ -861,10 +986,13 @@
           failed.push({ label: label || name, error: res.error });
         }
       } else {
-        const res = await setTextInputSafe(el, plan.value);
+        const res = await setTextInputSafe(el, cleanVal);
         if (res.ok) {
-          filled.push({ label: label || name, source: plan.source, method: res.method });
-          filledElements.push({ el, expected: plan.value, inputType: itype, label: label || name });
+          filled.push({ label: label || name, source: plan.source, method: res.method, ai_drafted: Boolean(plan.ai_drafted || plan.source === "ai_draft") });
+          filledElements.push({ el, expected: cleanVal, inputType: itype, label: label || name });
+          if (plan.ai_drafted || plan.source === "ai_draft") {
+            highlightGate(el, "#38bdf8", "AI drafted from your CV — review before Submit");
+          }
         } else {
           highlightGate(el, "#ff4d6d", res.error);
           failed.push({ label: label || name, error: res.error });
@@ -1003,15 +1131,32 @@
       }
     }
 
-    // STEP 7: Final full-form readback audit (catch React/SPA fields that cleared after blur!)
-    await sleep(200);
+    // STEP 7: Final full-form readback audit + auto-heal if slow ATS resume parser overwrote LinkedIn/Website!
+    await sleep(300);
     for (const item of filledElements) {
       const actual = normalizeForCompare(item.el.value, item.inputType);
       const exp = normalizeForCompare(item.expected, item.inputType);
       if (actual !== exp) {
-        highlightGate(item.el, "#ff4d6d", "Field reverted after blur");
-        failed.push({ label: item.label, error: "Reverted after blur on final readback audit" });
+        // Retry once cleanly in case an async resume parser overwrote our verified field
+        const retry = await setTextInputSafe(item.el, item.expected);
+        if (!retry.ok) {
+          highlightGate(item.el, "#ff4d6d", "Field reverted after blur");
+          failed.push({ label: item.label, error: "Reverted after blur on final readback audit" });
+        }
       }
+    }
+    // Schedule a background late-parser guard (+2.2s) so slow Greenhouse resume parsers can never clobber LinkedIn/Website!
+    if (resumeUploaded && filledElements.length) {
+      window.setTimeout(async () => {
+        for (const item of filledElements) {
+          if (!document.contains(item.el)) continue;
+          const actual = normalizeForCompare(item.el.value, item.inputType);
+          const exp = normalizeForCompare(item.expected, item.inputType);
+          if (actual !== exp && (item.inputType === "url" || /linkedin|website|email|name|phone/i.test(item.label))) {
+            await setTextInputSafe(item.el, item.expected);
+          }
+        }
+      }, 2200);
     }
 
     // Highlight Submit button visually (NEVER click it!)

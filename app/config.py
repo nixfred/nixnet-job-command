@@ -18,7 +18,7 @@ import sys
 import datetime
 from urllib.parse import urlparse
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 APP_NAME_DEFAULT = "NixNet Job Command"
 BRAND_DEFAULT = "nixfred"
 
@@ -439,6 +439,22 @@ class Config:
         # Title rules for job-alert triage. None means "use the built-in rules"; see alerts.configure().
         alerts = g("alerts")
         self.alerts = alerts if isinstance(alerts, dict) else None
+        # Optional OpenAI-compatible LLM endpoint for grounded AI pre-scanning of open-ended application questions.
+        llm_raw = g("llm")
+        if not isinstance(llm_raw, dict):
+            llm_raw = {}
+        try:
+            llm_timeout = max(5, int(os.environ.get("NJC_LLM_TIMEOUT") or llm_raw.get("timeout") or 45))
+        except (TypeError, ValueError):
+            llm_timeout = 45
+        self.llm = {
+            "url": str(os.environ.get("NJC_LLM_URL") or llm_raw.get("url") or "").strip(),
+            "model": str(os.environ.get("NJC_LLM_MODEL") or llm_raw.get("model") or "").strip(),
+            "fallback_model": str(os.environ.get("NJC_LLM_FALLBACK_MODEL") or llm_raw.get("fallback_model") or "").strip(),
+            "effort": str(os.environ.get("NJC_LLM_EFFORT") if os.environ.get("NJC_LLM_EFFORT") is not None else (llm_raw.get("effort") if llm_raw.get("effort") is not None else "none")).strip(),
+            "timeout": llm_timeout,
+            "api_key": str(os.environ.get("NJC_LLM_API_KEY") or llm_raw.get("api_key") or "").strip(),
+        }
         self.min_python = (3, 9)
 
     def require_python(self):

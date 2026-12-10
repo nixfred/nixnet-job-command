@@ -20,6 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "app"))
 
+import ai_answers as AIA  # noqa: E402
 import ats_fetch as ATS  # noqa: E402
 import autofill as AF  # noqa: E402
 import config  # noqa: E402
@@ -349,6 +350,53 @@ class AutomationUnitTests(unittest.TestCase):
         cl = CA.cover_letter({"company": "Acme Cloud", "role": "Solutions Engineer", "jd": "Kubernetes and Python"})
         self.assertIn("\n\n", cl)
 
+    def test_v071_field_fixes_and_ai_answer_guardrails(self):
+        ident_setting = {
+            "fields": [
+                {"label": "First name", "value": "Alexander"},
+                {"label": "Last name", "value": "Rivera"},
+                {"label": "Preferred name", "value": "Alex"},
+                {"label": "Email", "value": "alex@example.com"},
+                {"label": "LinkedIn", "value": "https://www.linkedin.com/in/alexriveraalexrivera"},
+                {"label": "Website", "value": "https://alexrivera.example.com/ai/"},
+            ]
+        }
+        profile = {"display_name": "Alex Rivera", "legal_name": "Alexander Rivera"}
+        facts = [{"q": "Requires visa or immigration sponsorship now or in the future", "a": "No"}]
+        questions = [
+            {"label": "LinkedIn Profile", "name": "q_li", "type": "input_text", "required": False},
+            {"label": "Website", "name": "q_web", "type": "input_text", "required": False},
+            {"label": "Legal Name (if different than above)", "name": "q_legal", "type": "input_text", "required": False},
+            {"label": "Would you like to include your LinkedIn profile, personal website or blog?", "name": "q_combo", "type": "input_text", "required": False},
+            {"label": "How did you hear about this job?", "name": "q_hear", "type": "input_text", "required": True},
+            {"label": "Do you now or will you in the future require immigration sponsorship to work at Acme?", "name": "q_spon", "type": "multi_value_single_select", "required": True,
+             "options": [{"label": "Yes", "value": "1"}, {"label": "No", "value": "0"}]},
+            {"label": "Longitude", "name": "longitude", "type": "input_hidden", "required": True},
+            {"label": "Latitude", "name": "latitude", "type": "input_hidden", "required": True},
+        ]
+        job = {"ref": "J-871", "company": "Acme", "role": "SA", "ats": "Greenhouse", "apply_url": "https://boards.greenhouse.io/acme/jobs/1", "questions": questions}
+        pkt = AF.build_packet(job, profile=profile, facts=facts, identity_setting=ident_setting)
+        by_name = {f["name"]: f for f in pkt["field_plan"]}
+        self.assertEqual(by_name["q_li"]["value"], "https://www.linkedin.com/in/alexrivera")
+        self.assertEqual(by_name["q_web"]["value"], "https://alexrivera.example.com")
+        self.assertEqual(by_name["q_legal"]["value"], "Alexander Rivera")
+        self.assertEqual(by_name["q_combo"]["value"], "https://alexrivera.example.com")
+        self.assertEqual(by_name["q_hear"]["value"], "LinkedIn")
+        self.assertEqual(by_name["q_spon"]["value"], "No")
+        # Hidden geolocation coords must NEVER pollute field_plan or missing_facts
+        self.assertNotIn("longitude", by_name)
+        self.assertNotIn("latitude", by_name)
+        self.assertEqual(pkt["missing_facts"], [])
+
+        # AI draftable filter: allow open-ended experience/motivation questions, refuse consent/EEO/sponsorship/identity
+        self.assertTrue(AIA.is_draftable_question("Have you interacted directly with clients to understand their needs and propose solutions? Explain in 1-2 sentences.", "textarea"))
+        self.assertTrue(AIA.is_draftable_question("Why do you want to work at Acme?", "input_text"))
+        self.assertFalse(AIA.is_draftable_question("Please acknowledge the Candidate Privacy Notice", "textarea"))
+        self.assertFalse(AIA.is_draftable_question("Gender", "input_text"))
+        self.assertFalse(AIA.is_draftable_question("Do you require immigration sponsorship?", "input_text"))
+        self.assertFalse(AIA.is_draftable_question("LinkedIn Profile", "input_text"))
+        self.assertFalse(AIA.is_draftable_question("Longitude", "input_hidden"))
+
 
 class AutomationApiTests(unittest.TestCase):
     @classmethod
@@ -598,6 +646,41 @@ class AutomationApiTests(unittest.TestCase):
         code, fetched = self.req("GET", "/api/jobs/" + new_ref)
         self.assertEqual(code, 200)
         self.assertEqual(fetched["company"], "PersistCo")
+
+    def test_v071_draft_answers_endpoint_with_mock_llm_and_fallback(self):
+        fake_llm_reply = (
+            "<think>checking dossier</think>\n"
+            "```json\n"
+            '{"q0": "I have led enterprise discovery engagements and built fixed-price proofs of concept.", '
+            '"q1": "Acme Cloud builds private AI tooling that matches my Kubernetes and MCP systems work."}\n'
+            "```"
+        )
+        orig_llm = dict(server.CFG.llm)
+        try:
+            server.CFG.llm.update({"url": "http://127.0.0.1:11434/v1", "model": "test-model", "effort": "none"})
+            with mock.patch.object(AIA, "_call_openai_compat", return_value=(fake_llm_reply, "test-model")):
+                code, res = self.req("POST", "/api/jobs/J-001/draft-answers", {
+                    "force": True,
+                    "include_why_company": True,
+                    "questions": [
+                        {"label": "Have you interacted directly with clients to understand their needs and propose solutions? Explain in 1-2 sentences.", "type": "textarea", "required": True},
+                    ],
+                })
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["used_llm"])
+            self.assertEqual(res["model"], "test-model")
+            self.assertGreaterEqual(res["count"], 2)
+            # Persisted on job and visible in packet
+            qs = [a["q"] for a in res["answers"]]
+            self.assertTrue(any("interacted directly with clients" in q for q in qs), qs)
+            self.assertTrue(any("Why do you want to work" in q for q in qs), qs)
+            # Zero <think> tags leaked
+            for a in res["drafted"]:
+                self.assertNotIn("<think>", a["a"])
+        finally:
+            server.CFG.llm.clear()
+            server.CFG.llm.update(orig_llm)
 
 
 if __name__ == "__main__":

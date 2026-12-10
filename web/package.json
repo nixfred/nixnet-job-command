@@ -1,6 +1,6 @@
 {
   "name": "nixnet-job-command-web",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "type": "module",
   "private": true,
   "scripts": {

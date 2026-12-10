@@ -51,6 +51,15 @@ assistant_name = "your assistant"
 [identity]
 vault = "Job Search"
 
+# Optional OpenAI-compatible local or cloud LLM for pre-scanning open-ended form questions
+# ("Why do you want to work at <Company>?", technical walkthroughs, etc.) strictly from master.md + profile.json.
+# [llm]
+# url = "http://127.0.0.1:11434/v1"
+# model = "gemma4:26b-a4b-it-qat"
+# fallback_model = "gpt-oss:20b"
+# effort = "none"
+# timeout = 45
+
 [fit]
 # Example rules only. Stored on each job as a fit_score; agents can use these.
 min_base_pay = 150000

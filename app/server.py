@@ -18,6 +18,7 @@ import user_md as UMD
 import resume as RES
 import ats_fetch as ATS
 import autofill as AF
+import ai_answers as AIA
 import onepassword as OP
 from config import CFG, VERSION
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -1533,6 +1534,84 @@ def job_packet_out(c, ref):
     )
 
 
+def draft_job_answers_unlocked(ref, b=None, actor="ai-draft"):
+    """Pre-scan open-ended form questions on `ref` (plus optional live DOM questions) and draft grounded AI answers."""
+    b = dict(b or {})
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+            rules = profile_rules(c)
+            facts = profile_facts(c)
+            ident_setting = _setting(c, "identity", None)
+        finally:
+            c.close()
+
+    master_md, _mp, _ex, _is_ex = load_master_resume()
+    extra_qs = b.get("questions") if isinstance(b.get("questions"), list) else None
+    include_why = b.get("include_why_company", True) is not False
+    force = bool(b.get("force", False))
+
+    res = AIA.draft_answers(
+        j,
+        master_md=master_md or "",
+        profile=CFG.profile,
+        facts=facts,
+        rules=rules,
+        identity_setting=ident_setting,
+        extra_questions=extra_qs,
+        include_why_company=include_why,
+        force=force,
+        llm_cfg=CFG.llm,
+    )
+
+    drafted = res.get("drafted") or []
+    with _lock:
+        c = db()
+        try:
+            cur_job = job_out(c, ref, full=False)
+            if not cur_job:
+                return None
+            existing_answers = list(cur_job.get("answers") or [])
+            by_norm = {}
+            for idx, item in enumerate(existing_answers):
+                if isinstance(item, dict) and item.get("q"):
+                    by_norm[AIA._norm(item["q"])] = idx
+            added_or_updated = 0
+            for d_item in drafted:
+                qn = AIA._norm(d_item["q"])
+                if qn in by_norm:
+                    old_item = existing_answers[by_norm[qn]]
+                    if force or not (old_item.get("a") or "").strip():
+                        existing_answers[by_norm[qn]] = d_item
+                        added_or_updated += 1
+                else:
+                    by_norm[qn] = len(existing_answers)
+                    existing_answers.append(d_item)
+                    added_or_updated += 1
+            if added_or_updated:
+                patch_job(c, ref, {"answers": existing_answers}, actor=actor)
+                c.commit()
+            packet = job_packet_out(c, ref)
+        finally:
+            c.close()
+
+    return {
+        "ok": True,
+        "ref": ref,
+        "used_llm": bool(res.get("used_llm")),
+        "model": res.get("model") or "",
+        "llm_error": res.get("llm_error"),
+        "count": len(drafted),
+        "saved": added_or_updated,
+        "drafted": drafted,
+        "answers": existing_answers,
+        "packet": packet,
+    }
+
+
 def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
     """One-call deep prep: live ATS/form probe -> tailored CV + Cover Letter PDFs -> custom answers -> autofill packet."""
     b = dict(b or {})
@@ -1578,6 +1657,15 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
             "reveal": bool(b.get("reveal")),
         }, actor=actor, client_ip=client_ip)
 
+    # Pre-scan open-ended form questions + "Why <Company>?" with grounded AI when [llm] is configured (or explicitly requested).
+    ai_res = None
+    want_ai = b.get("ai_answers")
+    if want_ai is True or (want_ai is not False and bool(CFG.llm.get("url") and CFG.llm.get("model"))):
+        ai_res = draft_job_answers_unlocked(ref, {
+            "force": bool(b.get("force_answers", False)),
+            "include_why_company": True,
+        }, actor=actor)
+
     with _lock:
         c = db()
         try:
@@ -1591,6 +1679,8 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
         errors.append("CV PDF failed: " + str(resume_res["pdf_error"]))
     if resume_res and resume_res.get("cover_letter_pdf_error"):
         errors.append("Cover letter PDF failed: " + str(resume_res["cover_letter_pdf_error"]))
+    if ai_res and ai_res.get("llm_error"):
+        errors.append("AI draft fallback: " + str(ai_res["llm_error"]))
     if packet and packet.get("hand_fill_needed") and packet.get("hand_fill_reasons"):
         errors.extend(packet["hand_fill_reasons"])
 
@@ -1603,6 +1693,7 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
         "errors": errors,
         "crawl": crawl_res,
         "resume": resume_res,
+        "ai_answers": ai_res,
         "packet": packet,
         "job": job_full,
     }
@@ -2157,7 +2248,9 @@ class H(BaseHTTPRequestHandler):
                        "jobs": c.execute("SELECT count(*) FROM jobs").fetchone()[0], "time": now(),
                        "contacts_live": crustdata_live_available(),
                        "resumes_dir": RESUMES, "client_resume_root": CFG.client_resume_root or RESUMES,
-                       "public_url": CFG.public_url or self._server_base_url()}
+                       "public_url": CFG.public_url or self._server_base_url(),
+                       "llm_configured": bool(CFG.llm.get("url") and CFG.llm.get("model")),
+                       "llm_model": CFG.llm.get("model") or ""}
             return self.send(200, payload)
         if p == "/api/jobs":
             jobs = all_jobs(c, light=q.get("full", ["0"])[0] != "1")
@@ -2347,6 +2440,10 @@ class H(BaseHTTPRequestHandler):
                 m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/prepare$", p)
                 if m:
                     r = prepare_job_full_unlocked(m.group(1), b, actor=actor, client_ip=self._client_ip())
+                    return self.send(200, r) if r else self.send(404, {"error": "not found"})
+                m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/draft-answers$", p)
+                if m:
+                    r = draft_job_answers_unlocked(m.group(1), b, actor=actor)
                     return self.send(200, r) if r else self.send(404, {"error": "not found"})
                 if p == "/api/onepassword/sync":
                     return self._handle_onepassword_sync(b, actor)

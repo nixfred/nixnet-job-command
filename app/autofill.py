@@ -85,6 +85,24 @@ def _split_name(full_name):
     return parts[0], parts[-1]
 
 
+def _clean_linkedin_url(url):
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    # Fix accidentally doubled slug (e.g. linkedin.com/in/handlehandle -> linkedin.com/in/handle)
+    m = re.match(r"^(https?://(?:www\.)?linkedin\.com/in/)([A-Za-z0-9_-]{4,})\2/?$", s, re.I)
+    if m:
+        s = m.group(1) + m.group(2)
+    return s
+
+
+def _clean_website_url(url):
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    return re.sub(r"^(https?://[^/]+)/ai/?$", r"\1", s, flags=re.I)
+
+
 def build_identity_map(job, profile, identity_setting, cfg=None):
     """Structured contact & link fields, choosing legal vs preferred name for the job's ATS."""
     id_map, extra = UMD._extract_identity_map(profile, identity_setting)
@@ -133,10 +151,10 @@ def build_identity_map(job, profile, identity_setting, cfg=None):
         "location": city_state,
         "timezone_label": tz_label,
         "job_title": id_map.get("job_title") or "",
-        "linkedin": id_map.get("linkedin") or "",
+        "linkedin": _clean_linkedin_url(id_map.get("linkedin") or ""),
         "github": id_map.get("github") or "",
-        "portfolio": id_map.get("portfolio") or id_map.get("website") or "",
-        "website": id_map.get("website") or id_map.get("portfolio") or "",
+        "portfolio": _clean_website_url(id_map.get("portfolio") or id_map.get("website") or ""),
+        "website": _clean_website_url(id_map.get("website") or id_map.get("portfolio") or ""),
         "extra": {k: v for k, v, _ in extra},
     }
 
@@ -229,11 +247,17 @@ def _identity_match(label, name, ident):
             base = ("%s, %s" % (loc, country)) if (country and country.lower() not in loc.lower()) else loc
             return ("%s (%s)" % (base, tz)) if tz else base, "identity:location_tz"
 
+    # Combined "LinkedIn profile, personal website or blog" -> prefer main personal website
+    if re.search(r"linkedin.*(website|blog|portfolio)|(website|blog|portfolio).*linkedin", lab, re.I):
+        val = ident.get("website") or ident.get("portfolio") or ident.get("linkedin")
+        if val:
+            return val, "identity:website"
+
     checks = [
+        (r"\blegal\s*(full\s*)?name\b|^legal_name$", "legal_name"),
         (r"\bpreferred\s*(first\s*)?name\b|^preferred_name$", "preferred_name"),
         (r"\bfirst\s*name\b|^first_name$|^firstname$", "first_name"),
         (r"\blast\s*name\b|\bsurname\b|\bfamily\s*name\b|^last_name$|^lastname$", "last_name"),
-        (r"\blegal\s*name\b", "legal_name"),
         (r"^(full\s*)?name$|^name$|^_systemfield_name$", "full_name"),
         (r"\bemail\b|^_systemfield_email$", "email"),
         (r"\bphone\b|\bmobile\b|\btelephone\b|^_systemfield_phone$", "phone"),
@@ -264,13 +288,20 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
     if not q_norm:
         return None, None, False
 
-    # 1. Job-specific answers already reviewed on this role
+    # 1. Job-specific answers already reviewed or AI-drafted on this role
     for a in job_answers or []:
         if not isinstance(a, dict) or not (a.get("a") or "").strip():
             continue
         aq = _norm(a.get("q"))
         if aq == q_norm or (len(q_norm) > 12 and aq and (q_norm in aq or aq in q_norm)):
-            return str(a["a"]).strip(), "job_answer", bool(a.get("needs_review"))
+            src_tag = "ai_draft" if a.get("ai_drafted") else "job_answer"
+            return str(a["a"]).strip(), src_tag, bool(a.get("needs_review"))
+    # Flexible "Why <Company> / Why this role?" match against AI-drafted job answers
+    if re.search(r"why\s+.*(work\s+(here|at|with|for)|interested\s+in|join|this\s+(company|role)|us\b)", label, re.I):
+        for a in job_answers or []:
+            if isinstance(a, dict) and (a.get("a") or "").strip() and re.search(r"why\s+.*(work|join|interested|company|us\b)", str(a.get("q") or ""), re.I):
+                src_tag = "ai_draft" if a.get("ai_drafted") else "job_answer"
+                return str(a["a"]).strip(), src_tag, bool(a.get("needs_review"))
 
     # 2. Exact confirmed-fact match first (before fuzzy overlap so specific questions win)
     for f in facts or []:
@@ -284,7 +315,7 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
     topic_patterns = [
         (r"currently\s+in\s+full-?time\s+education|currently\s+enrolled|\bstudent\b", "full-time education"),
         (r"authori[sz]ed\s+to\s+work|eligib\w*\s+to\s+work|legally\s+eligib|work\s+authorization|right\s+to\s+work", "authorized to work"),
-        (r"visa\s+sponsor|need\s+sponsorship|require\s+sponsorship|\bsponsorship\b", "visa sponsorship"),
+        (r"(visa|immigration|work)\s+sponsor|need\s+.*sponsorship|require\s+.*sponsorship|\bsponsorship\b", "sponsorship"),
         (r"over\s+(the\s+age\s+of\s+)?18|at\s+least\s+18", "over the age of 18"),
         (r"notice\s+period", "notice period"),
         (r"when\s+can\s+you\s+start|start\s+date|earliest\s+start|available\s+to\s+start", "when can you start"),
@@ -312,7 +343,7 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
                 if target in _norm(a.get("question")):
                     return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False
             if target == "how did you hear":
-                return "Company careers page", "default:source", False
+                return "LinkedIn", "default:source", False
             # Specific topic matched (like "full-time education") with no fact — do NOT let a broader fact hijack it.
             if target == "full-time education":
                 return None, None, False
@@ -465,6 +496,10 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         ftype = str(q.get("type") or "text").strip().lower()
         required = bool(q.get("required"))
         options = q.get("options") if isinstance(q.get("options"), list) else []
+
+        # Ignore hidden helper inputs (such as Greenhouse geolocation latitude/longitude coords).
+        if ftype in ("input_hidden", "hidden") or name.lower() in ("latitude", "longitude"):
+            continue
 
         if VOLUNTARY_EEO_RE.search(label) or VOLUNTARY_EEO_RE.search(name):
             field_plan.append({

@@ -4,4 +4,4 @@
 :HL["/_next/static/media/space_grotesk_latin_wght_normal-s.p.092gko6h6levo.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 2:[["children",{"s":"__PAGE__","h":160}]]
 1:[["children",{"s":"data","h":96,"c":"$Q2"}]]
-0:{"b":"v0.7.0","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"v0.7.1","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

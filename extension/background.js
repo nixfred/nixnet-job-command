@@ -164,6 +164,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             tailor: true,
             cover_letter: true,
             render_pdf: true,
+            ai_answers: true,
             force_answers: false,
             reveal: false,
           });
@@ -210,6 +211,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               tailor: true,
               cover_letter: true,
               render_pdf: true,
+              ai_answers: true,
               force_answers: false,
               reveal: false,
             });
@@ -263,6 +265,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === "SAVE_CONFIRMED_FACT") {
         const base = msg.serverUrl || (await getServerUrl());
         const res = await apiJson(base, "/api/profile/facts", "POST", { q: msg.q, a: msg.a });
+        sendResponse({ ok: true, result: res });
+        return;
+      }
+
+      if (msg.type === "DRAFT_OPEN_QUESTIONS") {
+        const base = msg.serverUrl || (await getServerUrl());
+        const ref = String(msg.ref || "").trim();
+        if (!ref) throw new Error("Missing job ref");
+        const res = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/draft-answers`, "POST", {
+          questions: Array.isArray(msg.questions) ? msg.questions : [],
+          include_why_company: true,
+          force: Boolean(msg.force),
+        });
         sendResponse({ ok: true, result: res });
         return;
       }

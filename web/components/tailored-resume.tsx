@@ -99,6 +99,26 @@ export function TailoredResumeCard({
     }
   }
 
+  const draftAiAnswers = async () => {
+    setBusy("ai")
+    setPrepErrors([])
+    try {
+      const r = await api<{ ok?: boolean; count?: number; saved?: number; used_llm?: boolean; model?: string; llm_error?: string }>(
+        `/api/jobs/${encodeURIComponent(job.ref)}/draft-answers`,
+        { method: "POST", body: { force: true, include_why_company: true } }
+      )
+      if (r.llm_error) {
+        toast.warning(`Drafted ${r.count || 0} answers via fallback (${r.llm_error})`)
+      } else {
+        toast.success(`Drafted ${r.count || 0} grounded AI answer${r.count === 1 ? "" : "s"}${r.model ? ` (${r.model})` : ""}`)
+      }
+      await refreshAll()
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const tailor = async (editedMd?: string) => {
     setBusy(editedMd ? "rebuild" : "tailor")
     setPrepErrors([])
@@ -146,6 +166,7 @@ export function TailoredResumeCard({
         errors?: string[]
         crawl?: { ats?: string; closed_reason?: string; questions_count?: number; fill_mode?: string; hand_fill_reasons?: string[] }
         resume?: JobResumeInfo
+        ai_answers?: { count?: number; used_llm?: boolean; model?: string; llm_error?: string }
         packet?: { apply_url?: string; hand_fill_needed?: boolean; hand_fill_reasons?: string[]; missing_facts?: { label: string }[] }
       }>(`/api/jobs/${encodeURIComponent(job.ref)}/prepare`, {
         method: "POST",
@@ -155,6 +176,7 @@ export function TailoredResumeCard({
           style,
           cover_letter: withCover,
           render_pdf: true,
+          ai_answers: true,
           force_answers: false,
           reveal: false,
         },
@@ -178,7 +200,8 @@ export function TailoredResumeCard({
       if (!autoLaunch) {
         const qn = r.crawl?.questions_count ? `, ${r.crawl.questions_count} form fields` : ""
         const cl = r.resume?.cover_letter?.pdf_file ? " + Cover PDF" : ""
-        toast(`Prepared ${job.ref}${qn} · ${r.resume?.pdf_file || "CV"}${cl}`)
+        const aiN = r.ai_answers?.count ? ` + ${r.ai_answers.count} AI answers` : ""
+        toast(`Prepared ${job.ref}${qn} · ${r.resume?.pdf_file || "CV"}${cl}${aiN}`)
         return
       }
 
@@ -285,6 +308,10 @@ export function TailoredResumeCard({
             <Button size="sm" variant="outline" onClick={probeForm} disabled={!!busy} title="Pre-connect to the live job URL to inspect ATS & form fields">
               <RefreshCwIcon className="size-3.5" />
               {busy === "probe" ? "Probing…" : "Probe form"}
+            </Button>
+            <Button size="sm" variant="outline" onClick={draftAiAnswers} disabled={!!busy} title="Pre-scan open-ended form questions and draft grounded answers from your CV">
+              <SparklesIcon className="size-3.5" />
+              {busy === "ai" ? "Drafting AI…" : "Draft AI answers"}
             </Button>
             <Button size="sm" variant="outline" onClick={() => prepareAndApply(false)} disabled={!!busy}>
               <SparklesIcon className="size-3.5" />

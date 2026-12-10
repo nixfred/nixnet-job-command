@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1 - 2026-12-09
+
+Grounded AI pre-scanner for open-ended form questions and live ATS field-mapping/autofill fixes.
+
+- **AI Pre-Scanner & Open-Ended Question Drafting (`app/ai_answers.py`, `POST /api/jobs/<ref>/draft-answers`)**: configurable `[llm]` section in `config.toml` (any OpenAI-compatible local Ollama/vLLM or cloud endpoint, pure stdlib). Automatically runs during `POST /api/jobs/<ref>/prepare` and live inside the Chrome extension (`DRAFT_OPEN_QUESTIONS`) to pre-draft grounded, first-person answers for open-ended application questions (such as *"Why do you want to work at <Company>?"*, client discovery questions, and technical project walkthroughs) strictly from verified `master.md` + `profile.json` facts, enforcing `never_say` rules, length limits, and hard exclusions (never drafts legal consents, voluntary EEO, identity fields, or immigration/salary facts).
+- **Field Mapping, URL Hygiene & Greenhouse React-Select v5 Fixes (`app/autofill.py`, `extension/content.js`)**:
+  - Skips hidden helper inputs (`input_hidden`, `latitude`, `longitude`) so Greenhouse geolocation fields no longer pollute `missing_facts`.
+  - Maps `"Legal Name (if different than above)"` to `legal_name` ahead of generic name checks, maps combined `"LinkedIn profile, personal website or blog"` questions to the candidate's main `website`, matches `"immigration sponsorship"` variants cleanly, and defaults `"How did you hear about this job?"` to `"LinkedIn"`.
+  - Clears inputs before writing via standard `Event("input")` (avoiding doubled LinkedIn slugs like `/in/handlehandle`), sanitizes stale `/ai/` website suffixes, checks React-Select v5 portal listboxes immediately before typing for reliable Yes/No selection, and runs a delayed `+2.2s` readback self-heal guard against slow async ATS resume parsers.
+- **UI (`web/components/tailored-resume.tsx`)**: adds one-click **Draft AI answers** button alongside **Probe form** and **Prepare & Autofill**.
+
 ## 0.7.0 - 2026-12-09
 
 Multi-client Tailscale architecture, universal pre-connect form inspection, 1-click Prepare & Autofill browser extension (with CV + Cover Letter PDF auto-attachment), cross-machine 1Password identity sync, loud hand-fill failure reporting, and a full security/correctness audit across backend, frontend, and CLI builders.
