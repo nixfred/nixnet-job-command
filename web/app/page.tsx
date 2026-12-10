@@ -227,8 +227,17 @@ function Streak({ s }: { s: Stats }) {
 }
 
 /* ---------- needs you ---------- */
-function NeedsYou({ s }: { s: Stats }) {
+function NeedsYou({ s, jobs }: { s: Stats; jobs: Job[] }) {
+  const handFill = jobs.filter((j) => j.status === "To apply" && (j.hand_fill_needed || j.fill_mode === "hand_fill"))
   const items = [
+    ...handFill.map((j) => ({
+      key: "h" + j.ref,
+      tag: "HAND",
+      tone: "text-destructive border-destructive/50",
+      ref: j.ref,
+      company: j.company,
+      text: j.next_action || "autofill flagged — hand fill needed",
+    })),
     ...s.upcoming.map((u) => ({ key: "i" + u.ref + u.at, tag: "INT", tone: "text-info border-info/40", ref: u.ref, company: u.company, text: new Date(u.at).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) })),
     ...s.followups.map((u) => ({ key: "f" + u.ref, tag: "F/U", tone: "text-warning border-warning/40", ref: u.ref, company: u.company, text: [u.next_action || "follow up", u.at].filter(Boolean).join(" · ") })),
     ...s.stale.map((u) => ({ key: "s" + u.ref, tag: "STALE", tone: "text-muted-foreground border-input", ref: u.ref, company: u.company, text: `applied ${u.date_applied}, no reply` })),
@@ -237,7 +246,7 @@ function NeedsYou({ s }: { s: Stats }) {
     <Panel title={<>needs you {!!items.length && <span className="text-foreground">{items.length}</span>}</>}>
       {items.length ? (
         <ul className="flex flex-col gap-2.5">
-          {items.slice(0, 6).map((it) => (
+          {items.slice(0, 8).map((it) => (
             <li key={it.key}>
               <Link href={jobHref(it.ref)} className="flex items-center gap-3 hover:text-mint">
                 <span className={cn("w-12 shrink-0 rounded border px-1 text-center font-mono text-[10px]", it.tone)}>{it.tag}</span>
@@ -249,7 +258,7 @@ function NeedsYou({ s }: { s: Stats }) {
           ))}
         </ul>
       ) : (
-        <p className="text-sm text-muted-foreground">Nothing waiting on you. Interviews and follow-ups show up here.</p>
+        <p className="text-sm text-muted-foreground">Nothing waiting on you. Interviews, hand-fill flags, and follow-ups show up here.</p>
       )}
     </Panel>
   )
@@ -371,11 +380,16 @@ function Today({ s }: { s: Stats }) {
               </Link>
             )}
             {!!pausedN && <span>{pausedN} paused by a skip or limit</span>}
+            {!!s.hand_fill_needed && (
+              <Link href="/queue" className="text-destructive hover:underline">
+                {s.hand_fill_needed} need hand fill →
+              </Link>
+            )}
           </p>
         </div>
         <div className="flex flex-col gap-5">
           <Streak s={s} />
-          <NeedsYou s={s} />
+          <NeedsYou s={s} jobs={jobs ?? []} />
           <Pipeline s={s} />
         </div>
       </div>

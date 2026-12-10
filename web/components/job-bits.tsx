@@ -52,6 +52,16 @@ export function JobBadges({ job, paused }: { job: Job; paused?: boolean }) {
           <Badge variant="destructive">HOT</Badge>
         </WithTip>
       )}
+      {job.hand_fill_needed && (
+        <WithTip tip={job.hand_fill_reason || "Autofill failed or site needs manual completion"}>
+          <Badge variant="destructive">HAND FILL</Badge>
+        </WithTip>
+      )}
+      {job.has_tailored_cv && !job.hand_fill_needed && (
+        <WithTip tip={job.has_cover_letter_pdf ? "Tailored CV + Cover Letter PDFs ready" : "Tailored CV PDF ready"}>
+          <Badge variant="secondary">{job.has_cover_letter_pdf ? "CV+CL ✓" : "CV ✓"}</Badge>
+        </WithTip>
+      )}
       {isStretch(job) && (
         <WithTip tip={job.stretch_reason || "Stretch role"}>
           <Badge variant="highlight">Stretch</Badge>
@@ -118,20 +128,19 @@ export function ExternalLink({ href, className, ...props }: Omit<React.Component
 }
 
 /* ---------- COPY ---------- */
-// navigator.clipboard needs a secure context (localhost). Over a tailnet IP, fall back to execCommand.
-export async function copyText(text: string) {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {}
+// navigator.clipboard needs a secure context (HTTPS or localhost). Over plain HTTP tailnet or inside
+// Radix Dialog focus traps, fall back cleanly without stealing scroll or losing dialog focus.
+function execCommandCopy(text: string): boolean {
+  const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const host = prev?.closest('[role="dialog"]') ?? document.body
   const ta = document.createElement("textarea")
   ta.value = text
   ta.setAttribute("readonly", "")
   ta.style.position = "fixed"
   ta.style.top = "-1000px"
-  document.body.appendChild(ta)
+  ta.style.left = "-1000px"
+  host.appendChild(ta)
+  ta.focus({ preventScroll: true })
   ta.select()
   ta.setSelectionRange(0, text.length)
   let ok = false
@@ -139,7 +148,22 @@ export async function copyText(text: string) {
     ok = document.execCommand("copy")
   } catch {}
   ta.remove()
+  try {
+    prev?.focus({ preventScroll: true })
+  } catch {}
   return ok
+}
+
+export async function copyText(text: string) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      return execCommandCopy(text)
+    }
+  }
+  return execCommandCopy(text)
 }
 
 export function CopyButton({
@@ -160,6 +184,8 @@ export function CopyButton({
   onCopied?: () => void
 }) {
   const [state, setState] = React.useState<"idle" | "ok" | "fail">("idle")
+  const timerRef = React.useRef<number | null>(null)
+  React.useEffect(() => () => { if (timerRef.current) window.clearTimeout(timerRef.current) }, [])
   return (
     <Button
       type="button"
@@ -169,12 +195,12 @@ export function CopyButton({
       onClick={async () => {
         const ok = await copyText((typeof text === "function" ? text() : text).trim())
         setState(ok ? "ok" : "fail")
-        setTimeout(() => setState("idle"), 1200)
+        if (timerRef.current) window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => setState("idle"), 1200)
         toast(ok ? "Copied to clipboard" : "Select and copy by hand")
         if (ok) onCopied?.()
-        // The answer library counts how often each answer is copied.
         if (ok && answerId)
-          api("/api/answers/" + answerId, { method: "PATCH", body: { used: (used || 0) + 1 }, quiet: true }).catch(() => {})
+          api("/api/answers/" + encodeURIComponent(answerId), { method: "PATCH", body: { used: (used || 0) + 1 }, quiet: true }).catch(() => {})
       }}
     >
       {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}

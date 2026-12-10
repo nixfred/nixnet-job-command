@@ -33,7 +33,7 @@ import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { api, display, refreshAll, safeUrl, STATUSES, useJob, useJobs, usePolicy, useStats } from "@/lib/api"
+import { api, ApiError, display, refreshAll, safeUrl, STATUSES, useJob, useJobs, usePolicy, useStats } from "@/lib/api"
 import { gcalLink, isPaused, shortTs } from "@/lib/jobs"
 import { cn } from "@/lib/utils"
 import type { JobDetail } from "@/lib/types"
@@ -61,8 +61,13 @@ const TRACKING: [keyof JobDetail, string, FieldKind, string?][] = [
 function TrackingField({ job, k, label, kind, ph }: { job: JobDetail; k: keyof JobDetail; label: string; kind: FieldKind; ph?: string }) {
   const stored = String(job[k] ?? "")
   const [v, setV] = React.useState(stored)
+  const focusedRef = React.useRef(false)
   const id = "f-" + String(k)
+  React.useEffect(() => {
+    if (!focusedRef.current) setV(stored)
+  }, [stored])
   const save = async () => {
+    focusedRef.current = false
     if (v === stored) return
     await patchJob(job.ref, { [k]: kind === "number" ? (v ? +v : null) : v })
   }
@@ -70,9 +75,28 @@ function TrackingField({ job, k, label, kind, ph }: { job: JobDetail; k: keyof J
     <Field>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
       {kind === "textarea" ? (
-        <Textarea id={id} placeholder={ph} value={v} onChange={(e) => setV(e.target.value)} onBlur={save} />
+        <Textarea
+          id={id}
+          placeholder={ph}
+          value={v}
+          onFocus={() => {
+            focusedRef.current = true
+          }}
+          onChange={(e) => setV(e.target.value)}
+          onBlur={save}
+        />
       ) : (
-        <Input id={id} type={kind} placeholder={ph} value={v} onChange={(e) => setV(e.target.value)} onBlur={save} />
+        <Input
+          id={id}
+          type={kind}
+          placeholder={ph}
+          value={v}
+          onFocus={() => {
+            focusedRef.current = true
+          }}
+          onChange={(e) => setV(e.target.value)}
+          onBlur={save}
+        />
       )}
     </Field>
   )
@@ -86,8 +110,8 @@ function Tracking({ job }: { job: JobDetail }) {
         <CardTitle className="text-lg">Tracking</CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
-        {/* Remount on each server version so fields show what was saved. */}
-        <FieldGroup key={job.updated_at} className="gap-3">
+        {/* Key on job.ref (not updated_at) so background SWR refreshes never wipe an active input. */}
+        <FieldGroup key={job.ref} className="gap-3">
           {TRACKING.map(([k, label, kind, ph]) => (
             <TrackingField key={k} job={job} k={k} label={label} kind={kind} ph={ph} />
           ))}
@@ -370,12 +394,18 @@ function JobView({ job }: { job: JobDetail }) {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild size="lg">
-            <a href={safeUrl(job.apply_url || job.posting_url)} target="_blank" rel="noopener noreferrer">
+          {safeUrl(job.apply_url || job.posting_url) === "#" ? (
+            <Button size="lg" disabled>
               Open application ↗
-            </a>
-          </Button>
-          {job.posting_url && job.posting_url !== job.apply_url && (
+            </Button>
+          ) : (
+            <Button asChild size="lg">
+              <a href={safeUrl(job.apply_url || job.posting_url)} target="_blank" rel="noopener noreferrer">
+                Open application ↗
+              </a>
+            </Button>
+          )}
+          {job.posting_url && job.posting_url !== job.apply_url && safeUrl(job.posting_url) !== "#" && (
             <Button asChild size="lg" variant="outline">
               <a href={safeUrl(job.posting_url)} target="_blank" rel="noopener noreferrer">
                 Posting ↗
@@ -439,42 +469,9 @@ function JobView({ job }: { job: JobDetail }) {
       </div>
 
       <DuplicateBanner job={job} />
-      <TailoredResumeCard job={job} />
+      <TailoredResumeCard key={job.ref} job={job} />
       <WhoToContact job={job} />
       <CustomAnswersCard job={job} />
-
-      <div className="grid gap-3.5 md:grid-cols-3">
-        <Alert variant="success">
-          <AlertDescription className="flex flex-col gap-1.5">
-            <b className="text-success">1 · Fill with 1Password</b>
-            <span className="flex items-center gap-2">
-              <b>{job.onepassword_identity || d.legalName}</b>
-              <CopyButton text={job.onepassword_identity || d.legalName} label="Copy name" />
-            </span>
-            <span className="text-sm text-muted-foreground">
-              Vault: {d.vaultName}. Click the form&apos;s first field, then pick this Identity from the 1Password menu.
-            </span>
-          </AlertDescription>
-        </Alert>
-        <Alert variant="success">
-          <AlertDescription className="flex flex-col gap-1.5">
-            <b className="text-success">2 · Resume and letter</b>
-            <b>{job.resume_version || d.defaultResume}</b>
-            <span className="text-sm text-muted-foreground">{job.cover_letter || "No cover letter needed"}</span>
-            <span className="text-sm text-muted-foreground">{d.resumeNote}</span>
-          </AlertDescription>
-        </Alert>
-        <Alert variant="warning">
-          <AlertDescription className="flex flex-col gap-1.5">
-            <b className="text-warning">3 · Copy the answers below</b>
-            <span className="text-sm">
-              {answers.length} pre-answered questions for this job
-              {questions.length ? `, from the real ${job.ats || ""} form (${questions.length} fields)` : ""}. Then paste the
-              confirmation screenshot and mark Applied.
-            </span>
-          </AlertDescription>
-        </Alert>
-      </div>
 
       <div className="grid items-start gap-3.5 lg:grid-cols-2">
         <div className="flex flex-col gap-3.5">
@@ -647,13 +644,13 @@ function JobView({ job }: { job: JobDetail }) {
 function JobPage() {
   const ref = useSearchParams().get("ref")
   const { data: job, error } = useJob(ref)
-  if (!ref || error)
+  if (!ref)
     return (
       <>
         <PageHeader title="Job not found" />
         <Empty>
           <EmptyHeader>
-            <EmptyTitle>{ref ? `No job ${ref}` : "No job selected"}</EmptyTitle>
+            <EmptyTitle>No job selected</EmptyTitle>
             <EmptyDescription>
               <Link href="/jobs">Back to all jobs</Link>
             </EmptyDescription>
@@ -661,6 +658,32 @@ function JobPage() {
         </Empty>
       </>
     )
+  if (error) {
+    const notFound = error instanceof ApiError && error.status === 404
+    return (
+      <>
+        <PageHeader title={notFound ? "Job not found" : "Could not load job"} />
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>{notFound ? `No job ${ref}` : `Failed to load ${ref}`}</EmptyTitle>
+            <EmptyDescription>
+              {notFound ? (
+                <Link href="/jobs">Back to all jobs</Link>
+              ) : (
+                <span>
+                  {error.message || "Server unreachable"}. Check the server connection or{" "}
+                  <Link href="/jobs" className="underline">
+                    return to all jobs
+                  </Link>
+                  .
+                </span>
+              )}
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </>
+    )
+  }
   if (!job) return <Skeleton className="h-96 w-full" />
   return <JobView job={job} />
 }

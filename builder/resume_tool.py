@@ -29,7 +29,19 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "app"))
 
+import config as CFG_MOD  # noqa: E402
 import resume as RES  # noqa: E402
+
+
+def default_server_url():
+    for k in ("NJC_URL", "JCC_URL"):
+        v = os.environ.get(k)
+        if v:
+            return v.rstrip("/")
+    cfg = CFG_MOD.Config()
+    if cfg.public_url:
+        return cfg.public_url.rstrip("/")
+    return "http://127.0.0.1:%d" % cfg.port
 
 
 def api_call(base, path, method="GET", body=None, actor="resume-tool", timeout=120):
@@ -108,7 +120,9 @@ def llm_refine_markdown(llm_url, model, master_md, draft_md, job, rules, api_key
     except Exception as e:
         return None, "LLM call failed: %s" % e
     msg = ((res.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-    msg = re.sub(r"^```(?:markdown|md)?\s*\n", "", msg.strip())
+    # Strip <think>...</think> reasoning blocks emitted by local thinking models (Qwen3/DeepSeek/etc.)
+    msg = re.sub(r"(?s)<think>.*?</think>\s*", "", msg).strip()
+    msg = re.sub(r"^```(?:markdown|md)?\s*\n", "", msg)
     msg = re.sub(r"\n```\s*$", "", msg).strip()
     if not msg.startswith("---") or "## Experience" not in msg:
         return None, "LLM output missing required frontmatter or Experience section"
@@ -151,6 +165,10 @@ def tailor_one(base, ref, style=None, cover_letter=False, llm_url="", llm_model=
         an.get("coverage_pct") if an.get("coverage_pct") is not None else "-",
         "OK" if (res.get("guard") or {}).get("ok", True) else "WARN",
     ))
+    if render_pdf and res.get("pdf_error"):
+        raise SystemExit("ERROR: CV PDF render failed for %s: %s" % (ref, res["pdf_error"]))
+    if render_pdf and cover_letter and res.get("cover_letter_pdf_error"):
+        raise SystemExit("ERROR: Cover letter PDF render failed for %s: %s" % (ref, res["cover_letter_pdf_error"]))
     if res.get("pdf_path"):
         print("  PDF: %s" % res["pdf_path"])
     if res.get("md_path"):
@@ -162,7 +180,7 @@ def tailor_one(base, ref, style=None, cover_letter=False, llm_url="", llm_model=
 
 def main():
     p = argparse.ArgumentParser(description="Tailor plain-text Markdown CVs and compile PDFs.")
-    p.add_argument("--url", default=os.environ.get("NJC_URL") or "http://127.0.0.1:%s" % (os.environ.get("NJC_PORT") or 8742))
+    p.add_argument("--url", default=default_server_url())
     sub = p.add_subparsers(dest="cmd", required=True)
 
     t = sub.add_parser("tailor", help="tailor CV from master.md for one job ref")

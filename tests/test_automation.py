@@ -2,6 +2,7 @@
 """Tests for v0.6.0 plain-text automation: user.md, master.md CV tailoring, PDF render, ATS URL parsing, and autofill packets."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import unittest
 from unittest import mock
 import urllib.error
 import urllib.request
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -21,6 +23,7 @@ sys.path.insert(0, str(REPO / "app"))
 import ats_fetch as ATS  # noqa: E402
 import autofill as AF  # noqa: E402
 import config  # noqa: E402
+import custom_answers as CA  # noqa: E402
 import resume as RES  # noqa: E402
 import server  # noqa: E402
 import user_md as UMD  # noqa: E402
@@ -198,6 +201,154 @@ class AutomationUnitTests(unittest.TestCase):
         finally:
             os.unlink(tmp_pdf)
 
+    def test_v070_cross_host_bundle_portability_and_appledouble_ignore(self):
+        tmp_dir = tempfile.mkdtemp(prefix="njc-port-")
+        try:
+            tdir = os.path.join(tmp_dir, "tailored")
+            os.makedirs(tdir, exist_ok=True)
+            pdf_name = "J-801_Acme_Alex_Rivera.pdf"
+            md_name = "J-801_Acme_Alex_Rivera.md"
+            cl_pdf = "J-801_Acme_CoverLetter_Alex_Rivera.pdf"
+            Path(tdir, pdf_name).write_bytes(b"%PDF-1.4\n")
+            Path(tdir, md_name).write_text("# Alex Rivera\n", encoding="utf-8")
+            Path(tdir, cl_pdf).write_bytes(b"%PDF-1.4\n")
+            meta = {
+                "ref": "J-801",
+                "company": "Acme",
+                "role": "SE",
+                "pdf_file": pdf_name,
+                "pdf_path": "/Users/otherhost/old/tailored/" + pdf_name,
+                "md_file": md_name,
+                "md_path": "/Users/otherhost/old/tailored/" + md_name,
+                "cover_letter": {
+                    "pdf_file": cl_pdf,
+                    "pdf_path": "/Users/otherhost/old/tailored/" + cl_pdf,
+                },
+            }
+            Path(tdir, "Alex_Rivera_Acme_J-801.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            # macOS AppleDouble resource fork must never shadow or break parsing
+            Path(tdir, "._Alex_Rivera_Acme_J-801.meta.json").write_bytes(b"\x00\x05\x16\x07junk")
+
+            loaded = RES.load_tailored_bundle(tmp_dir, "J-801")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["pdf_path"], os.path.join(tdir, pdf_name))
+            self.assertEqual(loaded["md_path"], os.path.join(tdir, md_name))
+            self.assertEqual(loaded["cover_letter"]["pdf_path"], os.path.join(tdir, cl_pdf))
+            listed = RES.list_tailored(tmp_dir)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["ref"], "J-801")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_v070_render_pdf_atomic_never_serves_stale(self):
+        tmp_dir = tempfile.mkdtemp(prefix="njc-pdf-")
+        try:
+            html_p = os.path.join(tmp_dir, "cv.html")
+            pdf_p = os.path.join(tmp_dir, "cv.pdf")
+            Path(html_p).write_text("<html><body>CV</body></html>", encoding="utf-8")
+            Path(pdf_p).write_bytes(b"%PDF-1.4\nSTALE\n")
+
+            fake_fail = mock.Mock(returncode=1, stdout=b"", stderr=b"chromium crashed")
+            with mock.patch.object(RES, "find_browser_binary", return_value="/usr/bin/chromium"), \
+                 mock.patch.object(RES.subprocess, "run", return_value=fake_fail):
+                res = RES.render_pdf(html_p, pdf_p)
+            self.assertFalse(res["ok"])
+            self.assertIn("crashed", res.get("error", ""))
+            # Original stale PDF was not overwritten with corrupt bytes, and no temp file leaked
+            leftovers = [f for f in os.listdir(tmp_dir) if f.endswith(".tmp.pdf") or ".tmp" in f]
+            self.assertEqual(leftovers, [])
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_v070_ats_eu_ashby_graphql_lever_html_and_ssrf(self):
+        eu_gh = ATS.parse_ats_url("https://job-boards.eu.greenhouse.io/euroco/jobs/445566")
+        self.assertEqual(eu_gh["ats"], "Greenhouse")
+        self.assertEqual(eu_gh.get("region"), "eu")
+
+        eu_lev = ATS.parse_ats_url("https://jobs.eu.lever.co/eurolev/abc-999")
+        self.assertEqual(eu_lev["ats"], "Lever")
+        self.assertEqual(eu_lev.get("region"), "eu")
+
+        wk = ATS.parse_ats_url("https://apply.workable.com/acmecorp/j/AB12CD34/")
+        self.assertEqual(wk["ats"], "Workable")
+        self.assertEqual(wk["job_id"], "AB12CD34")
+
+        sr = ATS.parse_ats_url("https://jobs.smartrecruiters.com/AcmeCorp/743999123456-se")
+        self.assertEqual(sr["ats"], "SmartRecruiters")
+        self.assertEqual(sr["job_id"], "743999123456")
+
+        # Guessed Greenhouse slug returning 404 must NOT falsely mark the job closed (live=None)
+        with mock.patch.object(ATS, "_get_json", return_value=(404, None)):
+            gh_res = ATS.fetch_greenhouse(["guessedco"], "12345", guessed=True)
+        self.assertIsNone(gh_res["live"])
+
+        # Ashby GraphQL applicationForm normalization
+        ashby_form = {
+            "sections": [{
+                "title": "Application",
+                "fieldEntries": [
+                    {"isRequired": True, "field": {"path": "_systemfield_name", "title": "Full Name", "type": "String"}},
+                    {"isRequired": True, "field": {"path": "_systemfield_resume", "title": "Resume", "type": "File"}},
+                    {"isRequired": True, "field": {"path": "work_auth", "title": "Authorized in US?", "type": "Boolean"}},
+                    {"isRequired": False, "field": {
+                        "path": "source", "title": "How did you hear?", "type": "ValueSelect",
+                        "selectableValues": [{"label": "LinkedIn", "value": "li"}],
+                    }},
+                ],
+            }]
+        }
+        norm_q = ATS._normalize_ashby_form(ashby_form)
+        self.assertEqual(len(norm_q), 4)
+        by_name = {q["name"]: q for q in norm_q}
+        self.assertEqual(by_name["_systemfield_resume"]["type"], "input_file")
+        self.assertEqual(by_name["work_auth"]["type"], "boolean")
+        self.assertEqual(by_name["source"]["options"][0]["label"], "LinkedIn")
+
+        # Lever / universal HTML form parser
+        sample_html = """
+        <form>
+          <label for="f1">Full Name *</label><input id="f1" name="name" type="text" required />
+          <label for="f2">Resume</label><input id="f2" name="resume" type="file" required />
+          <label for="f3">Work Auth</label>
+          <select id="f3" name="auth"><option value="">Select</option><option value="yes">Yes</option></select>
+        </form>
+        """
+        parsed_q, _iframes, forms_count = ATS._parse_html_form_questions(sample_html)
+        self.assertEqual(forms_count, 1)
+        labels = [q["label"] for q in parsed_q]
+        self.assertTrue(any("Full Name" in l for l in labels), labels)
+        self.assertTrue(any(q["type"] == "input_file" for q in parsed_q), parsed_q)
+
+        # SSRF guard blocks loopback, tailnet, and cloud metadata IPs
+        for bad in ("http://127.0.0.1:8742/api/health", "http://169.254.169.254/latest/meta-data/", "http://host.example.ts.net:8744/", "file:///etc/passwd"):
+            ok, err = ATS._validate_public_url(bad)
+            self.assertFalse(ok, f"Expected SSRF block for {bad}")
+            self.assertTrue(err)
+
+    def test_v070_option_matching_resume_url_and_cover_letter_paragraphs(self):
+        # Must not pick "Georgia" the country for US state, or match "US" inside "Australia"
+        m1 = AF._match_option("US", [{"label": "Australia", "value": "au"}, {"label": "United States", "value": "us"}])
+        self.assertIsNotNone(m1)
+        self.assertEqual(m1["value"], "us")
+
+        # "Resume URL" text field is NOT a file upload
+        job = {
+            "ref": "J-802", "company": "Acme", "role": "SE", "ats": "Custom",
+            "apply_url": "https://acme.example.com/apply",
+            "questions": [
+                {"label": "Link to Resume URL", "name": "resume_url", "type": "input_text", "required": False},
+                {"label": "Upload Resume/CV", "name": "resume_file", "type": "input_file", "required": True},
+            ],
+        }
+        pkt = AF.build_packet(job, profile={"display_name": "Alex Rivera"}, facts=[], identity_setting={"fields": []})
+        by_name = {f["name"]: f for f in pkt["field_plan"]}
+        self.assertNotEqual(by_name["resume_url"]["action"], "upload")
+        self.assertEqual(by_name["resume_file"]["action"], "upload")
+
+        # Custom cover_letter preserves double newlines between paragraphs
+        cl = CA.cover_letter({"company": "Acme Cloud", "role": "Solutions Engineer", "jd": "Kubernetes and Python"})
+        self.assertIn("\n\n", cl)
+
 
 class AutomationApiTests(unittest.TestCase):
     @classmethod
@@ -347,6 +498,106 @@ class AutomationApiTests(unittest.TestCase):
         self.assertEqual(names.get("job-tailor-resume-prepare"), "prepare")
         self.assertEqual(names.get("job-batch-prepare"), "prepare")
         self.assertEqual(names.get("job-sync-markdown"), "tool")
+
+    def test_v070_fill_report_fail_loudly_and_recovery(self):
+        code, fail_res = self.req("POST", "/api/jobs/J-001/fill-report", {
+            "ok": False,
+            "ats": "Workday",
+            "actor": "njc-extension",
+            "filled": [{"label": "Email", "value": "alex@example.com"}],
+            "failed_fields": [{"label": "Workday Account", "error": "login wall required"}],
+            "blockers": ["login_wall"],
+        })
+        self.assertEqual(code, 200)
+        self.assertFalse(fail_res["ok"])
+        self.assertTrue(fail_res["hand_fill_needed"])
+        self.assertTrue(fail_res["job"]["hand_fill_needed"])
+        self.assertIn("HAND FILL", fail_res["job"].get("next_action", ""))
+
+        # Visible in /api/stats and /api/jobs?hand_fill=1
+        code, st = self.req("GET", "/api/stats")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(st.get("hand_fill_needed", 0), 1)
+        code, hf_jobs = self.req("GET", "/api/jobs?hand_fill=1")
+        self.assertEqual(code, 200)
+        self.assertTrue(any(j["ref"] == "J-001" for j in hf_jobs))
+
+        # Recovery clears hand_fill_needed when a clean fill succeeds
+        code, ok_res = self.req("POST", "/api/jobs/J-001/fill-report", {
+            "ok": True,
+            "ats": "Workday",
+            "actor": "njc-extension",
+            "filled": [{"label": "Email", "value": "alex@example.com"}],
+            "failed_fields": [],
+            "blockers": [],
+            "missing_required": [],
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(ok_res["ok"])
+        self.assertFalse(ok_res["hand_fill_needed"])
+        self.assertFalse(ok_res["job"]["hand_fill_needed"])
+
+    def test_v070_extension_bundle_cors_default_resume_and_onepassword(self):
+        # Extension CORS preflight allowed
+        req = urllib.request.Request(
+            self.base + "/api/jobs/J-001/packet",
+            method="OPTIONS",
+            headers={"Origin": "chrome-extension://abcdefghijklmnop", "Access-Control-Request-Method": "GET"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 204)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "chrome-extension://abcdefghijklmnop")
+
+        # Extension bundle zip includes stamped server origin
+        code, zip_bytes = self.req("GET", "/api/extension/bundle.zip")
+        self.assertEqual(code, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("nixnet-autofill-extension/manifest.json", names)
+            self.assertIn("nixnet-autofill-extension/content.js", names)
+            self.assertIn("nixnet-autofill-extension/background.js", names)
+            self.assertIn("nixnet-autofill-extension/config.json", names)
+            cfg_json = json.loads(zf.read("nixnet-autofill-extension/config.json").decode("utf-8"))
+            self.assertTrue(cfg_json["server_url"].startswith("http"))
+
+        # Default resume download endpoint + ?download=1 header
+        os.makedirs(server.RESUMES, exist_ok=True)
+        Path(server.RESUMES, server.CFG.default_resume).write_bytes(b"%PDF-1.4\nDEFAULT\n")
+        req_dl = urllib.request.Request(self.base + "/api/resumes/default?download=1", method="GET")
+        with urllib.request.urlopen(req_dl, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("attachment;", resp.headers.get("Content-Disposition") or "")
+            self.assertTrue(resp.read().startswith(b"%PDF-"))
+
+        # 1Password status & client-pushed sync
+        code, op_st = self.req("GET", "/api/onepassword/status")
+        self.assertEqual(code, 200)
+        self.assertIn("vault", op_st)
+        self.assertIn("client_sync_command", op_st)
+
+        code, op_sync = self.req("POST", "/api/onepassword/sync", {
+            "vault": "Job Hunter",
+            "item_title": "Alex Rivera",
+            "fields": [
+                {"label": "Email", "value": "alex@example.com"},
+                {"label": "Phone", "value": "+1-555-0100"},
+                {"label": "Password", "value": "should-be-stripped"},
+            ],
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(op_sync["ok"])
+        self.assertEqual(op_sync["fields_count"], 2)
+        labels = [f["label"] for f in op_sync["identity"]["fields"]]
+        self.assertNotIn("Password", labels)
+
+        # Re-running server.init() on a populated DB must NEVER wipe or re-seed
+        code, added = self.req("POST", "/api/jobs", {"company": "PersistCo", "role": "Staff SE", "status": "To apply"})
+        self.assertEqual(code, 201)
+        new_ref = added["ref"]
+        server.init()
+        code, fetched = self.req("GET", "/api/jobs/" + new_ref)
+        self.assertEqual(code, 200)
+        self.assertEqual(fetched["company"], "PersistCo")
 
 
 if __name__ == "__main__":

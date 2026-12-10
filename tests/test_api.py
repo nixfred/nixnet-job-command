@@ -764,7 +764,7 @@ View job: https://www.linkedin.com/comm/jobs/view/9100000002/?trackingId=y
         AL = __import__("alerts")
         body = """Forward Deployed Engineer at Globex Test
 
-Hi, Fred.
+Hi, Alex.
 
 New matches for your presales job alert:
 

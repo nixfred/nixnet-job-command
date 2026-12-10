@@ -15,9 +15,15 @@ __pycache__/
 .DS_Store
 
 # Local copies of the examples. Keep the *.example.* files.
-config.toml
-config.json
-profile.json
+/config.toml
+/config.json
+/profile.json
+/user.md
+resumes/master.md
+resumes/tailored/
+resumes/*.pdf
+.*.env
+/static-overlay/
 
 # Editor and OS
 .idea/

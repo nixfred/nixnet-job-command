@@ -3,7 +3,7 @@
 import useSWR, { mutate } from "swr"
 import { toast } from "sonner"
 
-import type { ApplicationPacket, FeedbackNote, Job, JobDetail, JobResumeInfo, LibraryAnswer, Policy, ProfileInfo, Progress, ResumesOverview, Settings, SkillsInfo } from "@/lib/types"
+import type { ApplicationPacket, FeedbackNote, Job, JobDetail, JobResumeInfo, LibraryAnswer, OnePasswordStatus, Policy, ProfileInfo, Progress, ResumesOverview, Settings, SkillsInfo } from "@/lib/types"
 
 export class ApiError extends Error {
   constructor(
@@ -22,11 +22,19 @@ export async function api<T = unknown>(
   opts: Omit<RequestInit, "body"> & { body?: Body; quiet?: boolean } = {}
 ): Promise<T> {
   const { body, headers, quiet, ...rest } = opts
-  const r = await fetch(path, {
-    ...rest,
-    headers: { "content-type": "application/json", ...headers },
-    body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
-  })
+  let r: Response
+  try {
+    r = await fetch(path, {
+      ...rest,
+      headers: { "content-type": "application/json", ...headers },
+      body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
+    })
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Could not reach server"
+    const err = new ApiError(0, `Network error: ${msg}`)
+    if (!quiet) toast.error("Network error: could not reach server")
+    throw err
+  }
   if (!r.ok) {
     const text = await r.text()
     let msg = text
@@ -39,6 +47,36 @@ export async function api<T = unknown>(
   }
   const ct = r.headers.get("content-type") ?? ""
   return (ct.includes("json") ? r.json() : r.text()) as Promise<T>
+}
+
+// Hand off an application to the NixNet Chrome/Brave autofill extension if installed on this client.
+export function hasAutofillExtension(): boolean {
+  return typeof document !== "undefined" && Boolean(document.documentElement.dataset.njcExtension)
+}
+
+export function launchExtensionApply(opts: { ref: string; applyUrl: string; prepareFirst?: boolean }): Promise<{ ok: boolean; error?: string | null }> {
+  return new Promise((resolve) => {
+    if (typeof window === "undefined" || !hasAutofillExtension()) {
+      resolve({ ok: false, error: "Extension not installed in this browser" })
+      return
+    }
+    const requestId = "njc-" + Math.random().toString(36).slice(2)
+    const timer = window.setTimeout(() => {
+      window.removeEventListener("message", onMsg)
+      resolve({ ok: false, error: "Extension did not respond in time" })
+    }, 3000)
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.source !== window || !ev.data || ev.data.type !== "NJC_LAUNCH_APPLY_RESULT" || ev.data.requestId !== requestId) return
+      window.clearTimeout(timer)
+      window.removeEventListener("message", onMsg)
+      resolve({ ok: Boolean(ev.data.ok), error: ev.data.error ?? null })
+    }
+    window.addEventListener("message", onMsg)
+    window.postMessage(
+      { type: "NJC_LAUNCH_APPLY", requestId, ref: opts.ref, applyUrl: opts.applyUrl, prepareFirst: Boolean(opts.prepareFirst) },
+      "*"
+    )
+  })
 }
 
 export const fetcher = <T>(path: string) => api<T>(path, { quiet: true })
@@ -90,6 +128,8 @@ export interface Stats {
   favicon: string
   default_resume: string
   resume_note: string
+  client_resume_root?: string
+  public_url?: string
   timezone_label: string
   applied_today: number
   goal: number
@@ -104,6 +144,7 @@ export interface Stats {
   queued_to_apply?: number
   paused_to_apply?: number
   stretch_to_apply?: number
+  hand_fill_needed?: number
   applied_all_time?: number
   census?: [string, number][]
   tracked_line?: string
@@ -127,6 +168,7 @@ export const useJobResume = (ref: string | null) =>
   useSWR<JobResumeInfo>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/resume" : null, fetcher)
 export const useJobPacket = (ref: string | null) =>
   useSWR<ApplicationPacket>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/packet" : null, fetcher)
+export const useOnePasswordStatus = () => useSWR<OnePasswordStatus>("/api/onepassword/status", fetcher)
 
 // Display settings with the original UI's fallbacks.
 export function display(s: Stats | undefined) {

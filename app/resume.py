@@ -31,11 +31,36 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from urllib.parse import quote as _url_quote
 
 import custom_answers as CA
 import markdown as MD
 import profile_rules as PR
+import user_md as UMD
+
+try:
+    from config import CFG as _CFG
+except Exception:
+    _CFG = None
+
+
+def _today_iso():
+    if _CFG is not None:
+        try:
+            return _CFG.today().isoformat()
+        except Exception:
+            pass
+    return datetime.date.today().isoformat()
+
+
+def _now_iso():
+    if _CFG is not None:
+        try:
+            return _CFG.now().isoformat(timespec="seconds")
+        except Exception:
+            pass
+    return datetime.datetime.now().isoformat(timespec="seconds")
 
 
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,160}$")
@@ -421,7 +446,7 @@ def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_pr
     tailored_skills = [x[2] for x in scored_skills]
 
     # Emit clean tailored Markdown (fully editable plain text!)
-    today = datetime.date.today().isoformat()
+    today = _today_iso()
     lines = ["---"]
     fm_items = [
         ("ref", job.get("ref") or ""),
@@ -515,7 +540,7 @@ def verify_tailored_cv(tailored_md, master_text=None, rules=None):
 
     if master_text:
         master_years = set(re.findall(r"\b(?:19|20)\d{2}\b", master_text))
-        master_years.add(str(datetime.date.today().year))
+        master_years.add(_today_iso()[:4])
         _, t_body = MD.parse_frontmatter(tailored_md or "")
         t_sec = MD.split_sections(t_body)
         exp_text = t_sec.get("experience") or ""
@@ -723,7 +748,7 @@ def tailor_cover_letter(master_text, job, profile=None, rules=None):
     body = CA.cover_letter(job)
     co = CA.company_name(job)
     role = CA.role_name(job)
-    today = datetime.date.today().isoformat()
+    today = _today_iso()
     fm = [
         "---",
         "ref: %s" % json.dumps(job.get("ref") or ""),
@@ -781,39 +806,66 @@ def find_browser_binary():
 
 
 def render_pdf(html_path, pdf_path, timeout=30):
-    """Compile an HTML file to PDF via headless Chromium/Chrome/Brave (CPU only, --disable-gpu)."""
+    """Compile an HTML file to PDF via headless Chromium/Chrome/Brave (CPU only, --disable-gpu).
+
+    Renders to a temp file in the destination directory and atomically replaces `pdf_path` only
+    when Chrome exits 0 and writes a valid PDF, preventing stale-PDF false positives and EXDEV
+    failures across NFS/local filesystems.
+    """
     chrome = find_browser_binary()
     if not chrome:
         return {"ok": False, "error": "No Chromium, Chrome, or Brave binary found on PATH. Set NJC_CHROME_BIN to enable PDF output."}
-    os.makedirs(os.path.dirname(os.path.abspath(pdf_path)), exist_ok=True)
-    url = "file://" + os.path.abspath(html_path)
+    real_pdf = os.path.realpath(os.path.abspath(pdf_path))
+    dest_dir = os.path.dirname(real_pdf)
+    os.makedirs(dest_dir, exist_ok=True)
+    url = Path(os.path.abspath(html_path)).resolve().as_uri()
     last_err = ""
     for headless_flag in ("--headless=new", "--headless"):
-        with tempfile.TemporaryDirectory(prefix="njc-pdf-") as prof_dir:
-            cmd = [
-                chrome,
-                headless_flag,
-                "--disable-gpu",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-software-rasterizer",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--no-pdf-header-footer",
-                "--user-data-dir=" + prof_dir,
-                "--print-to-pdf=" + os.path.abspath(pdf_path),
-                url,
-            ]
-            try:
-                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
-                if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 512:
-                    with open(pdf_path, "rb") as f:
-                        magic = f.read(5)
-                    if magic == b"%PDF-":
-                        return {"ok": True, "pdf_path": pdf_path, "bytes": os.path.getsize(pdf_path), "engine": os.path.basename(chrome)}
-                last_err = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()[:300]
-            except Exception as e:
-                last_err = str(e)
+        fd, tmp_pdf = tempfile.mkstemp(prefix=".njc-pdf-", suffix=".pdf", dir=dest_dir)
+        os.close(fd)
+        try:
+            os.unlink(tmp_pdf)
+        except OSError:
+            pass
+        try:
+            with tempfile.TemporaryDirectory(prefix="njc-pdf-prof-") as prof_dir:
+                cmd = [
+                    chrome,
+                    headless_flag,
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-software-rasterizer",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--no-pdf-header-footer",
+                    "--user-data-dir=" + prof_dir,
+                    "--print-to-pdf=" + tmp_pdf,
+                    url,
+                ]
+                try:
+                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+                    if p.returncode == 0 and os.path.isfile(tmp_pdf) and os.path.getsize(tmp_pdf) > 512:
+                        with open(tmp_pdf, "rb") as f:
+                            magic = f.read(5)
+                        if magic == b"%PDF-":
+                            os.replace(tmp_pdf, real_pdf)
+                            return {
+                                "ok": True,
+                                "pdf_path": os.path.abspath(pdf_path),
+                                "bytes": os.path.getsize(real_pdf),
+                                "engine": os.path.basename(chrome),
+                            }
+                    err_txt = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()[:300]
+                    last_err = err_txt or ("Chromium exited %d without writing a valid PDF" % p.returncode)
+                except Exception as e:
+                    last_err = str(e)
+        finally:
+            if os.path.exists(tmp_pdf):
+                try:
+                    os.unlink(tmp_pdf)
+                except OSError:
+                    pass
     return {"ok": False, "error": last_err or "Headless PDF render failed"}
 
 
@@ -825,10 +877,78 @@ def safe_stem(job, candidate_name=""):
     return "%s_%s_%s" % (who, co, ref)
 
 
-def save_tailored_bundle(resumes_dir, job, tailored_md, analysis=None, guard=None, style=None, render_pdf_file=True, cover_letter=None):
+def _hydrate_bundle(bundle, tailored_dir):
+    """Re-derive host-local file paths from filenames in `tailored_dir` so NAS bundles work on any OS/host."""
+    if not isinstance(bundle, dict):
+        return None
+    out = dict(bundle)
+    tailored_abs = os.path.abspath(tailored_dir)
+
+    def _resolve(file_key, path_key):
+        fn = out.get(file_key)
+        if not fn and out.get(path_key):
+            fn = os.path.basename(str(out[path_key]))
+        if fn:
+            fn = os.path.basename(str(fn))
+            cand = os.path.join(tailored_abs, fn)
+            if os.path.isfile(cand):
+                out[file_key] = fn
+                out[path_key] = cand
+                return
+        out[path_key] = None
+        if file_key == "pdf_file":
+            out[file_key] = None
+
+    for fk, pk in (("md_file", "md_path"), ("txt_file", "txt_path"), ("html_file", "html_path"), ("pdf_file", "pdf_path")):
+        _resolve(fk, pk)
+
+    cl = out.get("cover_letter")
+    if isinstance(cl, dict):
+        cl2 = dict(cl)
+        for fk, pk in (("md_file", "md_path"), ("html_file", "html_path"), ("pdf_file", "pdf_path")):
+            fn = cl2.get(fk) or (os.path.basename(str(cl2[pk])) if cl2.get(pk) else None)
+            if fn:
+                fn = os.path.basename(str(fn))
+                cand = os.path.join(tailored_abs, fn)
+                if os.path.isfile(cand):
+                    cl2[fk] = fn
+                    cl2[pk] = cand
+                    continue
+            cl2[pk] = None
+            if fk == "pdf_file":
+                cl2[fk] = None
+        out["cover_letter"] = cl2
+    return out
+
+
+def _strip_host_paths(bundle):
+    """Persist only portable filenames in .meta.json (never host-specific absolute paths)."""
+    data = {k: v for k, v in bundle.items() if k not in ("md_path", "txt_path", "html_path", "pdf_path", "markdown")}
+    if isinstance(data.get("pdf_result"), dict):
+        data["pdf_result"] = {k: v for k, v in data["pdf_result"].items() if k != "pdf_path"}
+    if isinstance(data.get("cover_letter"), dict):
+        cl = {k: v for k, v in data["cover_letter"].items() if k not in ("md_path", "html_path", "pdf_path")}
+        if isinstance(cl.get("pdf_result"), dict):
+            cl["pdf_result"] = {k: v for k, v in cl["pdf_result"].items() if k != "pdf_path"}
+        data["cover_letter"] = cl
+    return data
+
+
+def save_tailored_bundle(
+    resumes_dir,
+    job,
+    tailored_md,
+    analysis=None,
+    guard=None,
+    style=None,
+    render_pdf_file=True,
+    cover_letter=None,
+    preserve_cover_letter=True,
+):
     """Write .md, .txt, .html, .meta.json, and (when Chrome is present) .pdf into resumes_dir/tailored/."""
     tailored_dir = os.path.join(resumes_dir, "tailored")
     os.makedirs(tailored_dir, exist_ok=True)
+    prior = load_tailored_bundle(resumes_dir, job.get("ref")) if (preserve_cover_letter and cover_letter is None) else None
     fm, _ = MD.parse_frontmatter(tailored_md)
     stem = safe_stem(job, fm.get("name") or fm.get("legal_name") or "")
 
@@ -846,12 +966,9 @@ def save_tailored_bundle(resumes_dir, job, tailored_md, analysis=None, guard=Non
 
     html_doc = render_resume_html(tailored_md, style=style)
     txt_doc = render_resume_txt(tailored_md)
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(tailored_md)
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write(txt_doc)
-    with open(html_path, "w", encoding="utf-8") as f:
-        f.write(html_doc)
+    UMD.write_atomic(md_path, tailored_md)
+    UMD.write_atomic(txt_path, txt_doc)
+    UMD.write_atomic(html_path, html_doc)
 
     pdf_res = render_pdf(html_path, pdf_path) if render_pdf_file else {"ok": False, "skipped": True}
     bundle = {
@@ -869,7 +986,7 @@ def save_tailored_bundle(resumes_dir, job, tailored_md, analysis=None, guard=Non
         "analysis": analysis or {},
         "guard": guard or {"ok": True, "issues": []},
         "style": style or fm.get("style") or "clean-blue",
-        "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _now_iso(),
     }
 
     if cover_letter:
@@ -877,23 +994,25 @@ def save_tailored_bundle(resumes_dir, job, tailored_md, analysis=None, guard=Non
         cl_md = os.path.join(tailored_dir, cl_stem + ".md")
         cl_html = os.path.join(tailored_dir, cl_stem + ".html")
         cl_pdf = os.path.join(tailored_dir, cl_stem + ".pdf")
-        with open(cl_md, "w", encoding="utf-8") as f:
-            f.write(cover_letter["markdown"])
-        with open(cl_html, "w", encoding="utf-8") as f:
-            f.write(cover_letter["html"])
+        UMD.write_atomic(cl_md, cover_letter["markdown"])
+        UMD.write_atomic(cl_html, cover_letter["html"])
         cl_pdf_res = render_pdf(cl_html, cl_pdf) if render_pdf_file else {"ok": False, "skipped": True}
         bundle["cover_letter"] = {
             "md_file": cl_stem + ".md",
             "html_file": cl_stem + ".html",
             "pdf_file": (cl_stem + ".pdf") if cl_pdf_res.get("ok") else None,
+            "md_path": cl_md,
+            "html_path": cl_html,
             "pdf_path": cl_pdf if cl_pdf_res.get("ok") else None,
+            "pdf_result": cl_pdf_res,
             "text": cover_letter["text"],
             "rule_hits": cover_letter.get("rule_hits") or [],
         }
+    elif prior and isinstance(prior.get("cover_letter"), dict):
+        bundle["cover_letter"] = prior["cover_letter"]
 
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(bundle, f, indent=2)
-    return bundle
+    UMD.write_atomic(meta_path, json.dumps(_strip_host_paths(bundle), indent=2) + "\n")
+    return _hydrate_bundle(bundle, tailored_dir)
 
 
 def load_tailored_bundle(resumes_dir, ref):
@@ -902,21 +1021,43 @@ def load_tailored_bundle(resumes_dir, ref):
     if not os.path.isdir(tailored_dir) or not ref:
         return None
     suffix = "_%s.meta.json" % ref
-    matches = [n for n in os.listdir(tailored_dir) if n.endswith(suffix)]
+    matches = [n for n in os.listdir(tailored_dir) if not n.startswith(".") and n.endswith(suffix)]
     if not matches:
         return None
     matches.sort(key=lambda n: os.path.getmtime(os.path.join(tailored_dir, n)), reverse=True)
-    meta_path = os.path.join(tailored_dir, matches[0])
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            bundle = json.load(f)
-    except Exception:
+    for meta_name in matches:
+        meta_path = os.path.join(tailored_dir, meta_name)
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            continue
+        bundle = _hydrate_bundle(raw, tailored_dir)
+        if not bundle:
+            continue
+        md_path = bundle.get("md_path")
+        if md_path and os.path.isfile(md_path):
+            with open(md_path, encoding="utf-8") as f:
+                bundle["markdown"] = f.read()
+        return bundle
+    return None
+
+
+def find_default_resume(resumes_dir, filename):
+    """Locate a configured default resume PDF inside resumes_dir (or its parent Jobs folder), safely."""
+    fn = os.path.basename(str(filename or "").strip())
+    if not fn or not SAFE_FILENAME_RE.match(fn):
         return None
-    md_path = bundle.get("md_path") or os.path.join(tailored_dir, bundle.get("md_file") or "")
-    if os.path.isfile(md_path):
-        with open(md_path, encoding="utf-8") as f:
-            bundle["markdown"] = f.read()
-    return bundle
+    roots = [resumes_dir]
+    parent = os.path.dirname(os.path.abspath(resumes_dir))
+    if parent and parent != os.path.abspath(resumes_dir):
+        roots.append(parent)
+    for r in roots:
+        base = os.path.realpath(r)
+        cand = os.path.realpath(os.path.join(base, fn))
+        if cand.startswith(base + os.sep) and os.path.isfile(cand):
+            return cand
+    return None
 
 
 def reveal_label(platform=None):
@@ -986,18 +1127,26 @@ def reveal_in_file_manager(path, platform=None, timeout=5):
 
 
 def list_tailored(resumes_dir):
-    """List every tailored CV bundle under resumes_dir/tailored/."""
+    """List every tailored CV bundle under resumes_dir/tailored/ (ignoring AppleDouble dotfiles)."""
     tailored_dir = os.path.join(resumes_dir, "tailored")
     if not os.path.isdir(tailored_dir):
         return []
-    out = []
+    by_ref = {}
     for n in sorted(os.listdir(tailored_dir)):
-        if not n.endswith(".meta.json"):
+        if n.startswith(".") or not n.endswith(".meta.json"):
             continue
         try:
             with open(os.path.join(tailored_dir, n), encoding="utf-8") as f:
-                out.append(json.load(f))
+                raw = json.load(f)
         except Exception:
             continue
+        bundle = _hydrate_bundle(raw, tailored_dir)
+        if not bundle:
+            continue
+        ref = bundle.get("ref") or n
+        prev = by_ref.get(ref)
+        if prev is None or (bundle.get("updated_at") or "") >= (prev.get("updated_at") or ""):
+            by_ref[ref] = bundle
+    out = list(by_ref.values())
     out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
     return out

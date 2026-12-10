@@ -25,8 +25,21 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "app"))
 sys.path.insert(0, str(REPO / "builder"))
+import config as CFG_MOD  # noqa: E402
 import resume_tool as RT  # noqa: E402
+
+
+def default_server_url():
+    for k in ("NJC_URL", "JCC_URL"):
+        v = os.environ.get(k)
+        if v:
+            return v.rstrip("/")
+    cfg = CFG_MOD.Config()
+    if cfg.public_url:
+        return cfg.public_url.rstrip("/")
+    return "http://127.0.0.1:%d" % cfg.port
 
 
 def api(base, path, method="GET", body=None, actor="auto-prep", timeout=120):
@@ -46,7 +59,7 @@ def pick_targets(base, args):
             continue
         if args.starred and not j.get("starred"):
             continue
-        if ats_filter and (j.get("ats") or "").lower() not in ats_filter:
+        if ats_filter and not any(tok in (j.get("ats") or "").lower() for tok in ats_filter):
             continue
         out.append(j)
         if len(out) >= args.top:
@@ -56,7 +69,7 @@ def pick_targets(base, args):
 
 def main():
     p = argparse.ArgumentParser(description="Deep pre-flight batch preparation for NixNet Job Command.")
-    p.add_argument("--url", default=os.environ.get("NJC_URL") or "http://127.0.0.1:%s" % (os.environ.get("NJC_PORT") or 8742))
+    p.add_argument("--url", default=default_server_url())
     p.add_argument("--top", type=int, default=5, help="number of queued roles to prepare (default 5)")
     p.add_argument("--refs", nargs="*", help="specific job refs (e.g. J-506 J-336)")
     p.add_argument("--starred", action="store_true", help="only starred roles")
@@ -65,15 +78,19 @@ def main():
     p.add_argument("--force-crawl", action="store_true", help="re-crawl even when JD & questions exist")
     p.add_argument("--close-gone", action="store_true", help="mark 404/expired ATS postings as Closed")
     p.add_argument("--style", default=None, help="CV print style: clean-blue | cyber-cyan | minimal-ats")
-    p.add_argument("--cover-letter", action="store_true", help="also generate a tailored cover letter PDF per role")
+    p.add_argument("--no-cover-letter", action="store_true", help="skip tailored cover letter PDF generation (default: ON)")
+    p.add_argument("--cover-letter", action="store_true", help="(default ON) generate tailored cover letter PDF per role")
+    p.add_argument("--probe-only", action="store_true", help="only run live pre-connect form probes to classify auto-ready vs hand-fill")
     p.add_argument("--no-pdf", action="store_true", help="skip PDF compilation (write .md/.txt/.html only)")
     p.add_argument("--llm-url", default=os.environ.get("NJC_LLM_URL") or "", help="optional OpenAI-compatible LLM base URL for CV refinement")
     p.add_argument("--llm-model", default=os.environ.get("NJC_LLM_MODEL") or "", help="model name for --llm-url")
     p.add_argument("--llm-key", default=os.environ.get("NJC_LLM_KEY") or "", help="optional bearer token for --llm-url")
+    p.add_argument("--llm-effort", default=os.environ.get("NJC_LLM_EFFORT") or "", help="optional reasoning_effort for thinking models")
     p.add_argument("--sync-user", action="store_true", help="export/sync user.md before preparing")
     p.add_argument("--interactive", action="store_true", help="prompt once for each missing required fact and save to profile/user.md")
     p.add_argument("--json", action="store_true", help="print machine-readable JSON report")
     args = p.parse_args()
+    want_cover = not args.no_cover_letter
 
     if args.sync_user:
         s = api(args.url, "/api/user.md/export", method="POST", body={})
@@ -88,76 +105,124 @@ def main():
     results = []
     missing_by_q = {}
 
+    hand_fill_roles = []
     for j in targets:
         ref = j["ref"]
-        prep = api(args.url, "/api/jobs/%s/prepare" % ref, method="POST", body={
-            "crawl": True,
-            "force_crawl": args.force_crawl,
-            "close_if_gone": args.close_gone,
-            "tailor": True,
-            "style": args.style,
-            "cover_letter": args.cover_letter,
-            "render_pdf": not args.no_pdf and not (args.llm_url and args.llm_model),
-        })
-        if prep.get("live") is False:
-            results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": False, "crawl": prep.get("crawl")})
-            continue
+        try:
+            if args.probe_only:
+                pr = api(args.url, "/api/jobs/%s/probe" % ref, method="POST", body={"close_if_gone": args.close_gone})
+                results.append({
+                    "ref": ref, "company": j.get("company"), "role": j.get("role"),
+                    "ats": pr.get("ats") or j.get("ats") or "-",
+                    "live": pr.get("live"),
+                    "fill_mode": pr.get("fill_mode"),
+                    "questions": pr.get("questions_count") or 0,
+                    "hand_fill_reasons": pr.get("hand_fill_reasons") or [],
+                })
+                if pr.get("fill_mode") == "hand_fill":
+                    hand_fill_roles.append((ref, j.get("company"), "; ".join(pr.get("hand_fill_reasons") or ["hand fill"])))
+                continue
 
-        # Optional local-LLM refinement pass with mandatory truth & rule guard
-        if args.llm_url and args.llm_model:
-            RT.tailor_one(
-                args.url, ref, style=args.style, cover_letter=args.cover_letter,
-                llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key, render_pdf=not args.no_pdf,
-            )
-            prep["packet"] = api(args.url, "/api/jobs/%s/packet" % ref)
-            prep["resume"] = api(args.url, "/api/jobs/%s/resume" % ref)
+            use_llm = bool(args.llm_url and args.llm_model)
+            prep = api(args.url, "/api/jobs/%s/prepare" % ref, method="POST", body={
+                "crawl": True,
+                "force_crawl": args.force_crawl,
+                "close_if_gone": args.close_gone,
+                "tailor": not use_llm,
+                "style": args.style,
+                "cover_letter": want_cover,
+                "render_pdf": not args.no_pdf,
+                "force_answers": False,
+            })
+            if prep.get("live") is False:
+                results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": False, "crawl": prep.get("crawl")})
+                continue
 
-        pkt = prep.get("packet") or {}
-        res_info = prep.get("resume") or {}
-        for mf in pkt.get("missing_facts") or []:
-            key = mf.get("label") or ""
-            if key:
-                rec = missing_by_q.setdefault(key, {"label": key, "refs": [], "options": mf.get("options") or []})
-                if ref not in rec["refs"]:
-                    rec["refs"].append(ref)
-        results.append({
-            "ref": ref,
-            "company": j.get("company"),
-            "role": j.get("role"),
-            "ats": (prep.get("job") or {}).get("ats") or j.get("ats") or "-",
-            "live": True,
-            "coverage_pct": ((res_info.get("analysis") or {}).get("coverage_pct")),
-            "pdf_file": res_info.get("pdf_file"),
-            "readiness": (pkt.get("readiness") or {}),
-        })
+            if use_llm:
+                RT.tailor_one(
+                    args.url, ref, style=args.style, cover_letter=want_cover,
+                    llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key,
+                    llm_effort=args.llm_effort, render_pdf=not args.no_pdf,
+                )
+                prep["packet"] = api(args.url, "/api/jobs/%s/packet" % ref)
+                prep["resume"] = api(args.url, "/api/jobs/%s/resume" % ref)
+
+            pkt = prep.get("packet") or {}
+            res_info = prep.get("resume") or {}
+            errs = list(prep.get("errors") or [])
+            if res_info.get("pdf_error"):
+                errs.append("CV PDF: " + str(res_info["pdf_error"]))
+            if res_info.get("cover_letter_pdf_error"):
+                errs.append("Cover PDF: " + str(res_info["cover_letter_pdf_error"]))
+            if not (res_info.get("guard") or {}).get("ok", True):
+                errs.append("Truth guard warnings: %d" % len((res_info.get("guard") or {}).get("issues") or []))
+            for mf in pkt.get("missing_facts") or []:
+                key = mf.get("label") or ""
+                if key:
+                    rec = missing_by_q.setdefault(key, {"label": key, "refs": [], "options": mf.get("options") or []})
+                    if ref not in rec["refs"]:
+                        rec["refs"].append(ref)
+            if pkt.get("hand_fill_needed") or errs:
+                hand_fill_roles.append((ref, j.get("company"), "; ".join(errs or pkt.get("hand_fill_reasons") or ["needs hand fill"])))
+            results.append({
+                "ref": ref,
+                "company": j.get("company"),
+                "role": j.get("role"),
+                "ats": (prep.get("job") or {}).get("ats") or j.get("ats") or "-",
+                "live": prep.get("live_status", "unchecked"),
+                "coverage_pct": ((res_info.get("analysis") or {}).get("coverage_pct")),
+                "pdf_file": res_info.get("pdf_file"),
+                "cover_pdf": ((res_info.get("cover_letter") or {}).get("pdf_file")),
+                "fill_mode": pkt.get("fill_mode") or "needs_prep",
+                "errors": errs,
+                "readiness": (pkt.get("readiness") or {}),
+            })
+        except BaseException as e:
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            hand_fill_roles.append((ref, j.get("company"), "Error: %s" % e))
+            results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": "error", "error": str(e)})
 
     if args.json:
         print(json.dumps({"results": results, "missing_facts": list(missing_by_q.values())}, indent=2))
         return
 
-    print("\n%-7s %-20s %-34s %-11s %-5s %-6s %-6s %-4s %s" % (
-        "REF", "COMPANY", "ROLE", "ATS", "LIVE", "CV%", "READY", "MISS", "TAILORED RESUME"
+    print("\n%-7s %-20s %-30s %-11s %-9s %-12s %-5s %-4s %s" % (
+        "REF", "COMPANY", "ROLE", "ATS", "LIVE", "MODE", "CV%", "MISS", "ARTIFACTS"
     ))
-    print("-" * 122)
+    print("-" * 126)
     for r in results:
-        if not r.get("live"):
-            print("%-7s %-20s %-34s %-11s %-5s %s" % (
-                r["ref"], str(r["company"])[:20], str(r["role"])[:34], "-", "GONE",
+        if r.get("live") is False:
+            print("%-7s %-20s %-30s %-11s %-9s %s" % (
+                r["ref"], str(r["company"])[:20], str(r["role"])[:30], "-", "GONE",
                 (r.get("crawl") or {}).get("closed_reason") or "expired"
             ))
             continue
-        rd = r["readiness"]
-        print("%-7s %-20s %-34s %-11s %-5s %-6s %-6s %-4d %s" % (
+        if r.get("error"):
+            print("%-7s %-20s %-30s %-11s %-9s %s" % (
+                r["ref"], str(r["company"])[:20], str(r["role"])[:30], "-", "ERROR", r["error"][:55]
+            ))
+            continue
+        rd = r.get("readiness") or {}
+        arts = " + ".join(x for x in (r.get("pdf_file"), r.get("cover_pdf")) if x) or (
+            "%d fields" % r.get("questions", 0) if args.probe_only else "(PDF MISSING!)"
+        )
+        print("%-7s %-20s %-30s %-11s %-9s %-12s %-5s %-4d %s" % (
             r["ref"],
             str(r["company"])[:20],
-            str(r["role"])[:34],
-            str(r["ats"])[:11],
-            "LIVE",
-            ("%s%%" % r["coverage_pct"]) if r["coverage_pct"] is not None else "-",
-            "%d%%" % (rd.get("score") or 0),
+            str(r["role"])[:30],
+            str(r.get("ats") or "-")[:11],
+            str(r.get("live") or "?")[:9],
+            str(r.get("fill_mode") or "-")[:12],
+            ("%s%%" % r["coverage_pct"]) if r.get("coverage_pct") is not None else "-",
             rd.get("missing_count") or 0,
-            r.get("pdf_file") or "(md only)",
+            arts,
         ))
+
+    if hand_fill_roles:
+        print("\nHAND FILL / ATTENTION NEEDED (%d):" % len(hand_fill_roles))
+        for ref, co, why in hand_fill_roles:
+            print("  ! %s (%s): %s" % (ref, co, why))
 
     if missing_by_q:
         print("\nMissing required screening questions across this batch (%d unique):" % len(missing_by_q))
@@ -174,8 +239,8 @@ def main():
                     saved += 1
             if saved:
                 print("Saved %d confirmed facts (and refreshed user.md). Re-run to verify 100%% readiness." % saved)
-    else:
-        print("\nZero missing required facts. Ready to run builder/form_filler.py or /job-pick-and-prepare!")
+    elif not hand_fill_roles and not args.probe_only:
+        print("\nAll prepared roles have CV + Cover Letter PDFs, zero missing facts, and zero hand-fill flags!")
 
 
 if __name__ == "__main__":

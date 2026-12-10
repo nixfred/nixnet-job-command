@@ -18,7 +18,7 @@ import sys
 import datetime
 from urllib.parse import urlparse
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 APP_NAME_DEFAULT = "NixNet Job Command"
 BRAND_DEFAULT = "nixfred"
 
@@ -174,6 +174,22 @@ def _as_list(v):
     return [v]
 
 
+def _host_only(h):
+    h = str(h or "").strip().lower()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else h[1:]
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+
+def _resolve_path(raw, root):
+    p = os.path.expanduser(str(raw or "").strip())
+    if not p:
+        return ""
+    if not os.path.isabs(p):
+        p = os.path.normpath(os.path.join(root, p))
+    return p
+
+
 class Config:
     def __init__(self):
         self.reload()
@@ -191,13 +207,13 @@ class Config:
                 cur = cur[k]
             return cur
 
-        profile_path = (
+        profile_path = _resolve_path(
             os.environ.get("NJC_PROFILE")
             or os.environ.get("JCC_PROFILE")
             or g("profile_path")
-            or os.path.join(root, "profile.json")
+            or os.path.join(root, "profile.json"),
+            root,
         )
-        profile_path = os.path.expanduser(profile_path)
         # Fall back to the example profile so a fresh clone still boots.
         if not os.path.isfile(profile_path):
             example = os.path.join(root, "profile.example.json")
@@ -232,12 +248,27 @@ class Config:
         self.favicon = g("favicon") or self.profile.get("favicon") or "/favicon.svg"
         # Optional folder whose files shadow app/static (logo, favicon, ...).
         ov = os.environ.get("NJC_STATIC_OVERLAY") or g("static_overlay") or self.profile.get("static_overlay") or ""
-        self.static_overlay = os.path.expanduser(ov) if ov else ""
+        self.static_overlay = _resolve_path(ov, root) if ov else ""
         self.default_resume = g("default_resume") or self.profile.get("default_resume") or "resume.pdf"
         self.resume_note = (
             g("resume_note") or self.profile.get("resume_note")
             or "Keep the file your profile names, and attach it on the official form."
         )
+        # Optional universal client display path (e.g. ~/nas/Jobs/job-command-center/resumes) so every
+        # Tailscale client sees the same portable path to the shared resumes directory.
+        self.client_resume_root = str(
+            os.environ.get("NJC_CLIENT_RESUME_ROOT")
+            or g("client_resume_root")
+            or self.profile.get("client_resume_root")
+            or ""
+        ).strip().rstrip("/")
+        # Optional canonical URL for remote clients and generated browser extension bundles
+        # (e.g. https://myhost.tailnet.ts.net:8744).
+        self.public_url = str(
+            os.environ.get("NJC_PUBLIC_URL")
+            or g("public_url")
+            or ""
+        ).strip().rstrip("/")
         # Appended to closed-at times in the UI, for example "ET".
         self.timezone_label = g("timezone_label") or self.profile.get("timezone_label") or ""
         self.legal_name = (
@@ -263,11 +294,12 @@ class Config:
             or "local"
         )
         data_default = os.path.join(root, "data")
-        self.data_dir = os.path.expanduser(
+        self.data_dir = _resolve_path(
             os.environ.get("NJC_DATA")
             or os.environ.get("JCC_DATA")
             or g("data_dir")
-            or data_default
+            or data_default,
+            root,
         )
         # Database file name inside data_dir. A new install uses njc.db; an
         # install migrated from the private Job Command Center keeps jcc.db.
@@ -278,16 +310,19 @@ class Config:
             or "njc.db"
         )
         # Where "export to Markdown" writes one file per role. Inside the data directory unless you name a folder.
-        self.markdown_dir = os.path.expanduser(
-            os.environ.get("NJC_MARKDOWN_DIR") or g("markdown_dir") or os.path.join(self.data_dir, "markdown")
+        self.markdown_dir = _resolve_path(
+            os.environ.get("NJC_MARKDOWN_DIR") or g("markdown_dir") or os.path.join(self.data_dir, "markdown"),
+            root,
         )
         # Where master.md and per-job tailored resumes (.md, .txt, .html, .pdf) live.
-        self.resumes_dir = os.path.expanduser(
-            os.environ.get("NJC_RESUMES_DIR") or g("resumes_dir") or os.path.join(self.data_dir, "resumes")
+        self.resumes_dir = _resolve_path(
+            os.environ.get("NJC_RESUMES_DIR") or g("resumes_dir") or os.path.join(self.data_dir, "resumes"),
+            root,
         )
         # Plain-text candidate dossier synced with profile.json, confirmed facts and standing rules.
-        self.user_md_path = os.path.expanduser(
-            os.environ.get("NJC_USER_MD") or g("user_md_path") or os.path.join(self.data_dir, "user.md")
+        self.user_md_path = _resolve_path(
+            os.environ.get("NJC_USER_MD") or g("user_md_path") or os.path.join(self.data_dir, "user.md"),
+            root,
         )
         seed_default = os.path.join(root, "seed", "example_seed.json")
         seed_raw = (
@@ -301,7 +336,7 @@ class Config:
         if str(seed_raw).strip().lower() in ("none", "off", "false", "disabled"):
             self.seed_path = None
         else:
-            self.seed_path = os.path.expanduser(seed_raw)
+            self.seed_path = _resolve_path(seed_raw, root)
         self.port = int(
             os.environ.get("NJC_PORT")
             or os.environ.get("JCC_PORT")
@@ -320,21 +355,48 @@ class Config:
             self.bind = [b.strip() for b in str(bind_raw).split(",") if b.strip()]
         if not self.bind:
             self.bind = ["127.0.0.1"]
-        # Never silently expand to all interfaces.
-        if "0.0.0.0" in self.bind and not (
+        # Never silently expand to all interfaces (IPv4 or IPv6).
+        if ({"0.0.0.0", "::"} & set(self.bind)) and not (
             os.environ.get("NJC_ALLOW_PUBLIC_BIND") or os.environ.get("JCC_ALLOW_PUBLIC_BIND")
         ):
             sys.stderr.write(
-                "refusing to bind 0.0.0.0 unless NJC_ALLOW_PUBLIC_BIND=1 is set; using 127.0.0.1\n"
+                "refusing to bind 0.0.0.0 or :: unless NJC_ALLOW_PUBLIC_BIND=1 is set; using 127.0.0.1\n"
             )
             self.bind = ["127.0.0.1"]
+        # Optional Linux interface restriction (e.g. "tailscale0") for non-loopback bind addresses via SO_BINDTODEVICE.
+        self.bind_device = str(
+            os.environ.get("NJC_BIND_DEVICE") or g("bind_device") or ""
+        ).strip()
         # Extra Host names the server answers to (a tailnet MagicDNS name, a LAN hostname). Loopback names and
-        # bind addresses are always allowed. Anything else gets 403, which blocks DNS-rebinding reads.
-        self.allowed_hosts = [h.lower() for h in _as_list(
+        # bind addresses are always allowed. Strip any accidental :port so both host and host:port entries work.
+        self.allowed_hosts = [_host_only(h) for h in _as_list(
             os.environ.get("NJC_ALLOWED_HOSTS")
             or os.environ.get("JCC_ALLOWED_HOSTS")
             or g("allowed_hosts")
-        )]
+        ) if _host_only(h)]
+        # Extra browser origins allowed for CORS & writes (e.g. TLS host forwarder origin or Chrome/Brave extension).
+        # Accepts exact http(s):// origins and chrome-extension://<id> (or "chrome-extension://*" when opted in).
+        self.allowed_origins = []
+        for o in _as_list(os.environ.get("NJC_ALLOWED_ORIGINS") or g("allowed_origins")):
+            o = str(o).strip().rstrip("/").lower()
+            if not o:
+                continue
+            if o.startswith(("chrome-extension://", "moz-extension://", "safari-web-extension://")):
+                self.allowed_origins.append(o)
+                continue
+            u = urlparse(o)
+            if u.scheme in ("http", "https") and u.hostname and u.path == "":
+                self.allowed_origins.append(o)
+            else:
+                sys.stderr.write("ignoring invalid allowed_origins entry %r\n" % o)
+        # Allow local unpacked browser extension requests over the tailnet by default (can be disabled via config).
+        allow_ext_raw = os.environ.get("NJC_ALLOW_EXTENSIONS")
+        if allow_ext_raw is None:
+            allow_ext_raw = g("allow_extensions")
+        if allow_ext_raw is None:
+            self.allow_extensions = True
+        else:
+            self.allow_extensions = str(allow_ext_raw).strip().lower() not in ("0", "false", "no", "off")
         # Extra browser origins allowed to write, for a frontend dev server (e.g. http://localhost:3000) that proxies
         # /api here. Loopback origins only: anything else would reopen cross-site writes, so it is dropped.
         self.dev_origins = []
@@ -392,7 +454,10 @@ class Config:
         try:
             from zoneinfo import ZoneInfo
             return ZoneInfo(name)
-        except Exception:
+        except Exception as e:
+            if not getattr(self, "_tz_warned", False):
+                self._tz_warned = True
+                sys.stderr.write("config: timezone %r unavailable (%s); falling back to host local timezone\n" % (name, e))
             return None
 
     def now(self):
@@ -417,6 +482,8 @@ class Config:
             "favicon": self.favicon,
             "default_resume": self.default_resume,
             "resume_note": self.resume_note,
+            "client_resume_root": self.client_resume_root,
+            "public_url": self.public_url,
             "timezone_label": self.timezone_label,
             "timezone": self.timezone,
             "version": VERSION,

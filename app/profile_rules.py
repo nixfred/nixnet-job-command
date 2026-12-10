@@ -110,13 +110,29 @@ def upsert_fact(stored, fact):
 
 
 def add_rule(stored, rule):
-    """Add a rule to the stored list unless the same rule is already there. Returns the new list."""
+    """Add a rule to the stored list, or merge new never_say phrases when the same rule already exists."""
     c = clean_rule(rule)
     if not c:
         raise ValueError('expected {"rule": "the instruction", "never_say": ["phrase", ...]}')
     c.pop("source")
-    keep = [r for r in (stored if isinstance(stored, list) else []) if clean_rule(r)]
-    if any(clean_rule(r)["rule"].lower() == c["rule"].lower() for r in keep):
+    keep = []
+    merged = False
+    for raw in (stored if isinstance(stored, list) else []):
+        cleaned = clean_rule(raw)
+        if not cleaned:
+            continue
+        cleaned.pop("source", None)
+        if cleaned["rule"].lower() == c["rule"].lower():
+            seen = {p.lower() for p in cleaned["never_say"]}
+            for p in c["never_say"]:
+                if p.lower() not in seen:
+                    seen.add(p.lower())
+                    cleaned["never_say"].append(p)
+            if not cleaned.get("added") and c.get("added"):
+                cleaned["added"] = c["added"]
+            merged = True
+        keep.append(cleaned)
+    if merged:
         return keep
     return keep + [c]
 

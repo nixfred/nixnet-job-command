@@ -14,6 +14,7 @@ import { typingOrDialog } from "@/components/app-shell"
 import { copyText, CopyButton, JobBadges, JobLink, Ref, StarButton, StatusBadge } from "@/components/job-bits"
 import { caItems, confirmDuplicates, CustomAnswersCard, DueCallout, DuplicateBanner, StretchReason, WhoToContact } from "@/components/job-sections"
 import { TailoredResumeCard } from "@/components/tailored-resume"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
@@ -25,8 +26,10 @@ import { companyState, isPaused, jobHref, jobMatches, outsideMatches, stretchApp
 import type { Job, JobDetail } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
-// Each queue keeps its search while you move around the app, like the original UI.
+// Each queue keeps its search and triage filter while you move around the app, like the original UI.
+type TriageFilter = "all" | "auto_ready" | "needs_prep" | "hand_fill"
 const queries = { queue: "", stretch: "" }
+const triages: { queue: TriageFilter; stretch: TriageFilter } = { queue: "all", stretch: "all" }
 
 function OutsideMatches({ jobs, q, inList, stretch }: { jobs: Job[]; q: string; inList: Job[]; stretch: boolean }) {
   const router = useRouter()
@@ -46,7 +49,9 @@ function OutsideMatches({ jobs, q, inList, stretch }: { jobs: Job[]; q: string; 
             size="sm"
             variant="outline"
             onClick={() => {
-              localStorage.setItem("jobsFilter", JSON.stringify({ q }))
+              try {
+                localStorage.setItem("jobsFilter", JSON.stringify({ q }))
+              } catch {}
               router.push("/jobs")
             }}
           >
@@ -278,7 +283,7 @@ function QueueJob({
       {/* centre: tailored CV + answers */}
       <section className="flex min-w-0 flex-col gap-4">
         <DuplicateBanner job={job} />
-        <TailoredResumeCard job={job} compact onApply={() => tick(0, true)} />
+        <TailoredResumeCard key={job.ref} job={job} compact onApply={() => tick(0, true)} />
         <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-card px-5 py-3">
           <h2 className="label-mono">answers for {job.company}</h2>
           {!!answers.length && (
@@ -361,22 +366,48 @@ function QueueJob({
 function Queue({ stretch }: { stretch: boolean }) {
   const router = useRouter()
   const refArg = useSearchParams().get("ref")
-  const { data: jobs } = useJobs()
+  const { data: jobs, error: jobsError } = useJobs()
   const { data: policy } = usePolicy()
   const { data: stats } = useStats()
   const mode = stretch ? "stretch" : "queue"
   const base = "/" + mode
   const [q, setQState] = React.useState(queries[mode])
+  const [triage, setTriageState] = React.useState<TriageFilter>(triages[mode])
+  const applyingRef = React.useRef(false)
   const setQ = (v: string) => {
     queries[mode] = v
     setQState(v)
   }
+  const setTriage = (v: TriageFilter) => {
+    triages[mode] = v
+    setTriageState(v)
+  }
 
-  const all = jobs ? (stretch ? stretchApplyQueue(jobs) : toApplyQueue(jobs, policy)) : []
-  const Q = all.filter((j) => jobMatches(j, q))
+  const all = React.useMemo(
+    () => (jobs ? (stretch ? stretchApplyQueue(jobs) : toApplyQueue(jobs, policy)) : []),
+    [jobs, stretch, policy]
+  )
+  const matchesTriage = (j: Job, f: TriageFilter) => {
+    if (f === "all") return true
+    if (f === "hand_fill") return Boolean(j.hand_fill_needed || j.fill_mode === "hand_fill")
+    return (j.fill_mode || "needs_prep") === f
+  }
+  const counts = React.useMemo(() => {
+    let auto = 0
+    let prep = 0
+    let hand = 0
+    for (const j of all) {
+      if (j.hand_fill_needed || j.fill_mode === "hand_fill") hand++
+      else if (j.fill_mode === "auto_ready") auto++
+      else prep++
+    }
+    return { all: all.length, auto_ready: auto, needs_prep: prep, hand_fill: hand }
+  }, [all])
+
+  const Q = all.filter((j) => matchesTriage(j, triage) && jobMatches(j, q))
   const idx = Math.max(0, Q.findIndex((j) => j.ref === refArg))
   const current = Q[idx]
-  const { data: job } = useJob(current?.ref ?? null)
+  const { data: job, error: jobError } = useJob(current?.ref ?? null)
 
   const go = React.useCallback(
     (d: number) => {
@@ -388,24 +419,33 @@ function Queue({ stretch }: { stretch: boolean }) {
   )
 
   const markApplied = React.useCallback(async () => {
-    if (!current || !jobs) return
-    if (!(await confirmDuplicates(current, jobs))) return
-    await api("/api/jobs/" + encodeURIComponent(current.ref), { method: "PATCH", body: { status: "Applied" } })
-    toast("Applied ✓ " + current.company)
-    // Like the original UI: go to the top of the queue (the best remaining role); when the queue is
-    // now empty, go to the dashboard.
-    await refreshAll()
-    const fresh = await api<Job[]>("/api/jobs", { quiet: true }).catch(() => jobs)
-    const rest = (stretch ? stretchApplyQueue(fresh) : toApplyQueue(fresh, policy)).filter(
-      (x) => x.ref !== current.ref && jobMatches(x, q)
-    )
-    const next = rest[0]
-    router.push(next ? base + "?ref=" + encodeURIComponent(next.ref) : "/")
-  }, [current, jobs, stretch, policy, q, base, router])
+    if (!current || !jobs || applyingRef.current) return
+    applyingRef.current = true
+    try {
+      if (!(await confirmDuplicates(current, jobs))) return
+      await api("/api/jobs/" + encodeURIComponent(current.ref), { method: "PATCH", body: { status: "Applied" } })
+      toast("Applied ✓ " + current.company)
+      // Like the original UI: go to the top of the queue (the best remaining role); when the queue is
+      // now empty, go to the dashboard.
+      await refreshAll()
+      const [fresh, freshPolicy] = await Promise.all([
+        api<Job[]>("/api/jobs", { quiet: true }).catch(() => jobs),
+        api<typeof policy>("/api/company-policy", { quiet: true }).catch(() => policy),
+      ])
+      const rest = (stretch ? stretchApplyQueue(fresh) : toApplyQueue(fresh, freshPolicy)).filter(
+        (x) => x.ref !== current.ref && matchesTriage(x, triage) && jobMatches(x, q)
+      )
+      const next = rest[0]
+      router.push(next ? base + "?ref=" + encodeURIComponent(next.ref) : "/")
+    } finally {
+      applyingRef.current = false
+    }
+  }, [current, jobs, stretch, policy, triage, q, base, router])
 
   const pausedN = stats?.paused_to_apply ?? policy?.paused_to_apply ?? 0
   const stretchN = stats?.stretch_to_apply ?? 0
-  const count = `${q ? `${Q.length} of ${all.length}` : all.length} ${stretch ? "stretch" : "in queue"}${
+  const filtered = Boolean(q || triage !== "all")
+  const count = `${filtered ? `${Q.length} of ${all.length}` : all.length} ${stretch ? "stretch" : "in queue"}${
     !stretch && pausedN ? ` · ${pausedN} paused` : ""
   }${!stretch && stretchN ? ` · ${stretchN} stretch` : ""}`
 
@@ -435,6 +475,38 @@ function Queue({ stretch }: { stretch: boolean }) {
             </Link>
           ))}
         </nav>
+        <div role="group" aria-label="Autofill filter" className="flex flex-wrap rounded-lg border bg-card p-0.5 font-mono text-xs">
+          {(
+            [
+              ["all", "All", counts.all, false],
+              ["auto_ready", "Auto-ready", counts.auto_ready, false],
+              ["needs_prep", "Needs prep", counts.needs_prep, false],
+              ["hand_fill", "Hand fill", counts.hand_fill, true],
+            ] as const
+          ).map(([key, label, n, warn]) => {
+            const on = triage === key
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={on}
+                onClick={() => setTriage(key)}
+                className={cn(
+                  "flex h-8 items-center gap-1.5 rounded-md px-2.5 transition-colors",
+                  on
+                    ? warn
+                      ? "bg-destructive/90 font-semibold text-destructive-foreground"
+                      : "bg-accent font-semibold text-foreground"
+                    : warn && n > 0
+                      ? "text-destructive hover:bg-destructive/10"
+                      : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {label} <span className="opacity-75">{n}</span>
+              </button>
+            )
+          })}
+        </div>
         {!!segs && (
           <div className="flex items-center gap-1.5" aria-label={`Role ${idx + 1} of ${Q.length}`}>
             {Array.from({ length: segs }, (_, i) => (
@@ -465,10 +537,19 @@ function Queue({ stretch }: { stretch: boolean }) {
           />
         </div>
       </div>
-      {jobs && (q || (!stretch && pausedN > 0)) && <p className="font-mono text-xs text-muted-foreground">{count}</p>}
+      {jobs && (filtered || (!stretch && pausedN > 0)) && <p className="font-mono text-xs text-muted-foreground">{count}</p>}
     </div>
   )
 
+  if (jobsError) {
+    return (
+      <Alert variant="destructive">
+        <AlertDescription>
+          Could not load the job queue ({jobsError.message || "server unreachable"}). Check that NixNet Job Command is running and refresh.
+        </AlertDescription>
+      </Alert>
+    )
+  }
   if (!jobs) return <Skeleton className="h-96 w-full" />
 
   let body: React.ReactNode
@@ -479,14 +560,18 @@ function Queue({ stretch }: { stretch: boolean }) {
         : pausedN
           ? "Queue paused"
           : "Queue cleared"
-      : `No matches in the ${stretch ? "stretch" : "apply"} queue`
+      : triage !== "all" && !q
+        ? `No roles in "${triage.replace("_", " ")}"`
+        : `No matches in the ${stretch ? "stretch" : "apply"} queue`
     const desc = !all.length
       ? stretch
         ? "No To apply roles are in Stretch. Weak-fit roles land here so you can still apply, and you can move any role between Stretch and the main queue from its job page."
         : pausedN
           ? `${pausedN} To apply role${pausedN === 1 ? " is" : "s are"} paused by a company skip or apply limit. They are not closed and will return to the queue when the skip or limit lifts.`
           : "Every tracked role is applied or closed. Add a new role when you are ready for fresh leads."
-      : "Press Esc to clear the search."
+      : triage !== "all"
+        ? "Switch the autofill filter back to All or clear the search."
+        : "Press Esc to clear the search."
     body = (
       <Card>
         <Empty>
@@ -498,7 +583,14 @@ function Queue({ stretch }: { stretch: boolean }) {
             </EmptyTitle>
             <EmptyDescription>{desc}</EmptyDescription>
           </EmptyHeader>
-          {!q && (
+          {triage !== "all" && (
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button variant="outline" onClick={() => setTriage("all")}>
+                Show all roles
+              </Button>
+            </div>
+          )}
+          {!q && triage === "all" && (
             <div className="flex flex-wrap justify-center gap-2">
               <Button onClick={() => openAddJob()}>Add a role</Button>
               <Button asChild variant="outline">
@@ -509,11 +601,18 @@ function Queue({ stretch }: { stretch: boolean }) {
         </Empty>
       </Card>
     )
+  } else if (jobError) {
+    body = (
+      <Alert variant="destructive">
+        <AlertDescription>Could not load {current.ref}: {jobError.message || "server error"}.</AlertDescription>
+      </Alert>
+    )
   } else if (!job || job.ref !== current.ref) {
     body = <Skeleton className="h-96 w-full" />
   } else {
     body = (
       <QueueJob
+        key={job.ref}
         job={job}
         position={idx + 1}
         total={Q.length}

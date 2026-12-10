@@ -5,7 +5,7 @@ Stdlib only (Python 3.9+): http.server + sqlite3. No pip installs.
 Binds 127.0.0.1 by default, never 0.0.0.0 unless you opt in.
 Profile, proofs, fit rules and daily goal come from config and profile files.
 """
-import base64, csv, io, json, os, re, sqlite3, sys, threading, time, uuid, datetime
+import base64, csv, io, json, os, re, socket, sqlite3, sys, threading, time, traceback, uuid, datetime, zipfile
 import custom_answers as CA
 import duplicates as DUP
 import alerts as AL
@@ -18,6 +18,7 @@ import user_md as UMD
 import resume as RES
 import ats_fetch as ATS
 import autofill as AF
+import onepassword as OP
 from config import CFG, VERSION
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, quote
@@ -41,7 +42,7 @@ def configure_alerts():
 
 def apply_runtime():
     """Reload config (used by tests that set env after import)."""
-    global ROOT, DATA, STATIC, SHOTS, RESUMES, USER_MD, DB, SEED, PORT, BIND, PROGRESS_START
+    global ROOT, DATA, STATIC, SHOTS, RESUMES, USER_MD, DB, SEED, PORT, BIND, PROGRESS_START, CRUSTDATA_ENV
     CFG.reload()
     ROOT = CFG.app_dir
     DATA = CFG.data_dir
@@ -54,6 +55,7 @@ def apply_runtime():
     PORT = CFG.port
     BIND = list(CFG.bind)
     PROGRESS_START = CFG.progress_start
+    CRUSTDATA_ENV = os.path.join(DATA, ".crustdata.env")
     configure_alerts()
 
 # On hold: a saved role with a blocker (hold_reason); it is out of the apply queue but not closed.
@@ -79,13 +81,72 @@ def _host_only(h):
         return h[1:h.find("]")] if "]" in h else h[1:]
     return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
 
+def _norm_origin_netloc(u):
+    host = (u.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    port = u.port
+    if port is None:
+        return host
+    if (u.scheme == "http" and port == 80) or (u.scheme == "https" and port == 443):
+        return host
+    return "%s:%d" % (host, port)
+
+
+def _norm_host_header(host_hdr, scheme="http"):
+    h = (host_hdr or "").strip().lower()
+    if not h:
+        return ""
+    u = urlparse("%s://%s" % (scheme, h))
+    return _norm_origin_netloc(u)
+
+
 def allowed_hosts():
     """Host names this server answers to. None means any (all-interfaces bind with no allowed_hosts set)."""
-    extra = {h.lower() for h in CFG.allowed_hosts}
-    binds = {b.lower() for b in BIND}
+    extra = {_host_only(h) for h in CFG.allowed_hosts if _host_only(h)}
+    binds = {_host_only(b) for b in BIND if _host_only(b)}
     if binds & ANY_ADDR and not extra:
         return None
     return LOOPBACK_HOSTS | (binds - ANY_ADDR) | extra
+
+
+def _origin_allowed(origin, host):
+    """Return True if browser Origin is same-origin, an allowed tailnet/proxy origin, dev_origin, or allowed extension."""
+    if not origin:
+        return False
+    orig = origin.strip().rstrip("/")
+    orig_low = orig.lower()
+    if orig_low in CFG.dev_origins:
+        return True
+    for ao in CFG.allowed_origins:
+        if ao.endswith("://*"):
+            if orig_low.startswith(ao[:-1]):
+                return True
+        elif orig_low == ao:
+            return True
+    if CFG.allow_extensions and orig_low.startswith(("chrome-extension://", "moz-extension://", "safari-web-extension://")):
+        return True
+    u = urlparse(orig_low)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    if host and _norm_origin_netloc(u) == _norm_host_header(host, u.scheme):
+        return True
+    # Allow host-served TLS forwarders (e.g. https://jobs.example.ts.net:8744 -> 127.0.0.1:8743)
+    # ONLY when matching explicit CFG.public_url (never arbitrary ports on the same host).
+    if CFG.public_url and orig_low == CFG.public_url.lower():
+        return True
+    return False
+
+
+def cors_origin_for(headers):
+    """Return the exact Origin to echo in Access-Control-Allow-Origin, or None."""
+    origin = headers.get("Origin")
+    if not origin:
+        return None
+    if _origin_allowed(origin, headers.get("Host")):
+        return origin.strip()
+    return None
+
 
 def request_problem(headers, mutating):
     """Why a request must be refused, or None.
@@ -96,16 +157,16 @@ def request_problem(headers, mutating):
     """
     hosts = allowed_hosts()
     host = headers.get("Host")
-    if host and hosts is not None and _host_only(host) not in hosts:
-        return "unknown Host header %r; add it to allowed_hosts in config to use this name" % host
+    if hosts is not None:
+        if not host:
+            return "missing Host header"
+        if _host_only(host) not in hosts:
+            return "unknown Host header %r; add it to allowed_hosts in config to use this name" % host
     if not mutating:
         return None
     origin = headers.get("Origin")
     if origin is not None:
-        # Same origin only: the page's scheme://host:port must be this server as the browser addressed it.
-        u = urlparse(origin)
-        same = u.scheme in ("http", "https") and host and u.netloc.lower() == host.strip().lower()
-        if not same and origin.strip().rstrip("/").lower() not in CFG.dev_origins:
+        if not _origin_allowed(origin, host):
             return "cross-origin write refused (Origin %s)" % origin
     elif (headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
         return "cross-site write refused"
@@ -246,7 +307,8 @@ def replace_contacts(c, ref, people, actor="app"):
 def db():
     c = sqlite3.connect(DB, timeout=10)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=10000")
+    c.execute("PRAGMA synchronous=NORMAL")
     return c
 
 # The answers table flags "needs a human decision". Databases migrated from the
@@ -270,9 +332,31 @@ def answer_row(r):
     return d
 
 
+def _warn_if_network_db(path):
+    """Warn loudly on startup if the SQLite DB appears to live on NFS/SMB/CIFS (WAL corrupts on network shares)."""
+    try:
+        real = os.path.realpath(path)
+        if os.path.isfile("/proc/mounts"):
+            best_mp, best_fs = "", ""
+            with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        mp, fs = parts[1], parts[2].lower()
+                        if (real == mp or real.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best_mp):
+                            best_mp, best_fs = mp, fs
+            if best_fs in ("nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "fuse.sshfs"):
+                sys.stderr.write("WARNING: SQLite database %s is on network filesystem %s (%s). Move data_dir to local disk!\n" % (real, best_fs, best_mp))
+    except Exception:
+        pass
+
+
 def init():
     os.makedirs(SHOTS, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB)), exist_ok=True)
+    _warn_if_network_db(DB)
     c = db()
+    c.execute("PRAGMA journal_mode=WAL")
     c.executescript("""
     CREATE TABLE IF NOT EXISTS jobs(ref TEXT PRIMARY KEY, data TEXT NOT NULL, status TEXT, updated_at TEXT);
     CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT, ts TEXT, field TEXT, old TEXT, new TEXT, actor TEXT);
@@ -298,14 +382,20 @@ def init():
     if SEED and os.path.exists(SEED):
         with open(SEED, encoding='utf-8') as _sf:
             seed = json.load(_sf)
-        if seed.get("shift_dates_to_today"):
-            seed = shift_seed_dates(seed)
+        raw_ver = str(seed.get("generated_at") or os.path.basename(SEED))
+        is_example_seed = bool(seed.get("shift_dates_to_today")) or os.path.basename(SEED) == "example_seed.json"
+        existing_jobs = c.execute("SELECT count(*) FROM jobs").fetchone()[0]
         row = c.execute("SELECT v FROM meta WHERE k='seed_version'").fetchone()
-        if not row or row["v"] != seed.get("generated_at"):
+        # Never clobber a non-empty real database with example_seed.json (and never re-run a date-shifted seed daily).
+        if is_example_seed and existing_jobs > 0:
+            pass
+        elif not row or row["v"] != raw_ver:
+            if seed.get("shift_dates_to_today"):
+                seed = shift_seed_dates(seed)
             res = seed_import(c, seed, actor="seed")
-            c.execute("INSERT INTO meta(k,v) VALUES('seed_version',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (seed.get("generated_at"),))
+            c.execute("INSERT INTO meta(k,v) VALUES('seed_version',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (raw_ver,))
             c.commit()
-            sys.stderr.write("%s seed %s imported: %s\n" % (now(), seed.get("generated_at"), res))
+            sys.stderr.write("%s seed %s imported: %s\n" % (now(), raw_ver, res))
     sweep_no_response(c)
     c.close()
 
@@ -365,8 +455,8 @@ def seed_import(c, seed, actor="import", overwrite=False):
         if not ref:
             if not (j.get("company") and j.get("role")):
                 continue
-            refs = [r[0] for r in c.execute("SELECT ref FROM jobs").fetchall()]
-            ref = "J-%03d" % (max([int(r[2:]) for r in refs if r[2:].isdigit()] + [200]) + 1)
+            refs = [r[0] for r in c.execute("SELECT ref FROM jobs WHERE ref LIKE 'J-%'").fetchall()]
+            ref = "J-%03d" % (max([int(r[2:]) for r in refs if r.startswith("J-") and r[2:].isdigit()] + [200]) + 1)
             j["ref"] = ref
         log = j.pop("activity", None)
         for k in ("history", "screenshots") + tuple(DERIVED_FIELDS):
@@ -448,14 +538,15 @@ def seed_import(c, seed, actor="import", overwrite=False):
         out["rejected_reason"] = "refs may only use letters, digits and '-'; answer ids also allow '_' (max 64)"
     return out
 
-def job_out(c, ref, full=True):
+def job_out(c, ref, full=True, policy=None):
     row = c.execute("SELECT data FROM jobs WHERE ref=?", (ref,)).fetchone()
     if not row:
         return None
     d = json.loads(row["data"])
     d["starred"] = is_starred(d)
     if full:
-        CP.annotate_jobs([d], CP.company_policy(c, all_jobs(c)))
+        pol = policy if policy is not None else CP.company_policy(c, all_jobs(c), today=today_et())
+        CP.annotate_jobs([d], pol)
         d["screenshots"] = [dict(r) for r in c.execute("SELECT id,filename,caption,ts FROM shots WHERE ref=? ORDER BY ts", (ref,))]
         d["history"] = [dict(r) for r in c.execute("SELECT ts,field,old,new,actor FROM history WHERE ref=? ORDER BY id DESC LIMIT 200", (ref,))]
         d["activity"] = activity_for(c, ref)
@@ -479,7 +570,8 @@ def is_starred(d):
 # a whole job (or a partial one) cannot overwrite or wipe them. Company pause comes from the skip list and
 # apply limits (/api/company-skips, /api/company-limits), not from the job.
 DERIVED_FIELDS = frozenset(("company_paused", "pause_until", "pause_reason", "search", "n_answers", "n_custom",
-                            "n_questions", "who_contacts", "contacts_live", "activity"))
+                            "n_questions", "who_contacts", "contacts_live", "activity",
+                            "has_tailored_cv", "has_cover_letter_pdf", "fill_mode"))
 
 # ---- activity log: dated free-text notes on a role ("recruiter called", "sent the take-home") ----
 # The history table records which field changed. This is what happened, in the user's or an agent's words.
@@ -551,16 +643,53 @@ def _custom_count(ca):
         return len(ca.get("items") or ca.get("answers") or [])
     return len(ca)
 
+def _tailored_index():
+    """Fast directory scan of tailored CV & cover letter PDFs by job ref (single os.listdir call)."""
+    cv_refs, cl_refs = set(), set()
+    tailored_dir = os.path.join(RESUMES, "tailored")
+    if not os.path.isdir(tailored_dir):
+        return cv_refs, cl_refs
+    try:
+        names = os.listdir(tailored_dir)
+    except OSError:
+        return cv_refs, cl_refs
+    for n in names:
+        if n.startswith(".") or not n.endswith(".pdf"):
+            continue
+        m_cl = re.search(r"_([A-Za-z0-9\-]+)_CoverLetter\.pdf$", n)
+        if m_cl:
+            cl_refs.add(m_cl.group(1))
+            continue
+        m_cv = re.search(r"_([A-Za-z0-9\-]+)\.pdf$", n)
+        if m_cv:
+            cv_refs.add(m_cv.group(1))
+    return cv_refs, cl_refs
+
+
 def all_jobs(c, light=True):
+    cv_refs, cl_refs = _tailored_index() if light else (set(), set())
     out = []
     for r in c.execute("SELECT data FROM jobs"):
         d = json.loads(r["data"])
         d["starred"] = is_starred(d)
         if light:
+            ref = d.get("ref") or ""
             d["search"] = search_blob(d)
             d["n_answers"] = len(d.pop("answers", []) or [])
             d["n_custom"] = _custom_count(d.pop("custom_answers", None))
             d["n_questions"] = len(d.get("questions") or [])
+            d["has_tailored_cv"] = ref in cv_refs
+            d["has_cover_letter_pdf"] = ref in cl_refs
+            probe = d.get("form_probe") if isinstance(d.get("form_probe"), dict) else None
+            last_fill = d.get("last_fill_report") if isinstance(d.get("last_fill_report"), dict) else None
+            hf = bool(d.get("hand_fill_needed") or (probe and probe.get("fill_mode") == "hand_fill") or (last_fill and not last_fill.get("ok")))
+            d["hand_fill_needed"] = hf
+            if hf:
+                d["fill_mode"] = "hand_fill"
+            elif ref in cv_refs and (d.get("apply_url") or d.get("posting_url")):
+                d["fill_mode"] = "auto_ready"
+            else:
+                d["fill_mode"] = "needs_prep"
             d.pop("questions", None)
             d.pop("jd", None)
         out.append(d)
@@ -710,8 +839,13 @@ def lookup(c, q):
 MD_MANIFEST = ".njc-export.json"
 
 def markdown_files(c):
-    """{relative file name: text} for every role."""
-    return {MD.file_name(j): MD.job_to_md(j) for j in (job_out(c, r["ref"]) for r in c.execute("SELECT ref FROM jobs ORDER BY ref").fetchall())}
+    """{relative file name: text} for every role (single precomputed company policy pass)."""
+    pol = CP.company_policy(c, all_jobs(c, light=True), today=today_et())
+    return {
+        MD.file_name(j): MD.job_to_md(j)
+        for j in (job_out(c, r["ref"], full=True, policy=pol) for r in c.execute("SELECT ref FROM jobs ORDER BY ref").fetchall())
+        if j
+    }
 
 def markdown_export(c):
     """Write one file per role under the configured folder. Files this app wrote before and no longer needs
@@ -735,8 +869,7 @@ def markdown_export(c):
                     continue
         except OSError:
             pass
-        with open(fp, "w", encoding="utf-8") as f:
-            f.write(text)
+        UMD.write_atomic(fp, text)
         written += 1
     removed = 0
     for rel in before - set(files):
@@ -744,8 +877,7 @@ def markdown_export(c):
         if fp.startswith(root + os.sep) and fp.endswith(".md") and os.path.isfile(fp):
             os.remove(fp)
             removed += 1
-    with open(manifest, "w", encoding="utf-8") as f:
-        json.dump({"exported_at": now(), "files": sorted(files)}, f, indent=1)
+    UMD.write_atomic(manifest, json.dumps({"exported_at": now(), "files": sorted(files)}, indent=1))
     return {"dir": root, "roles": len(files), "written": written, "unchanged": len(files) - written, "removed": removed}
 
 def markdown_import(c, b, actor="import"):
@@ -808,11 +940,16 @@ def user_md_render(c):
     )
 
 def _maybe_refresh_user_md(c):
-    if USER_MD and os.path.isfile(USER_MD):
+    if not USER_MD:
+        return None
+    if os.path.isfile(USER_MD) or os.path.isdir(os.path.dirname(os.path.abspath(USER_MD))):
         try:
             UMD.write_atomic(USER_MD, user_md_render(c))
-        except OSError:
-            pass
+            return None
+        except OSError as e:
+            sys.stderr.write("%s warning: failed to refresh user.md at %s: %s\n" % (now(), USER_MD, e))
+            return str(e)
+    return None
 
 def user_md_export(c):
     text = user_md_render(c)
@@ -824,8 +961,33 @@ def user_md_export(c):
         "rules": len(profile_rules(c)),
     }
 
+def _merge_identity_fields_into_setting(cur_identity, parsed_identity):
+    """Apply edited frontmatter identity keys from user.md back into settings.identity without wiping fields."""
+    if not parsed_identity:
+        return cur_identity, False
+    ident = dict(cur_identity) if isinstance(cur_identity, dict) else {"status": "", "identities": [], "fields": [], "steps": []}
+    fields = [dict(f) for f in (ident.get("fields") or []) if isinstance(f, dict)]
+    key_to_label = {k: lab for k, lab in UMD.IDENTITY_KEYS}
+    changed = False
+    for k, val in parsed_identity.items():
+        lab = key_to_label.get(k)
+        if not lab or not str(val or "").strip():
+            continue
+        val_s = str(val).strip()
+        hit = next((f for f in fields if str(f.get("label") or "").strip().lower() == lab.lower()), None)
+        if hit:
+            if hit.get("value") != val_s:
+                hit["value"] = val_s
+                changed = True
+        else:
+            fields.append({"label": lab, "value": val_s, "section": ""})
+            changed = True
+    if changed:
+        ident["fields"] = fields
+    return ident, changed
+
 def user_md_sync(c, b, actor="user-md"):
-    """Read user.md (from body.text or USER_MD on disk), merge confirmed facts & rules, and write back normalized user.md."""
+    """Read user.md (from body.text or USER_MD on disk), merge identity, confirmed facts & rules, and write back."""
     raw = b.get("text") if isinstance(b, dict) else None
     if raw is None:
         if not os.path.isfile(USER_MD):
@@ -837,20 +999,27 @@ def user_md_sync(c, b, actor="user-md"):
     stored_rules = _setting(c, PR.RULES_KEY, [])
     before_f = len(stored_facts)
     before_r = len(stored_rules)
+    today_s = today_et().isoformat()
     for f in parsed["facts"]:
         f = dict(f)
-        f.setdefault("confirmed", today_et().isoformat())
+        if not f.get("confirmed"):
+            f["confirmed"] = today_s
         stored_facts = PR.upsert_fact(stored_facts, f)
     for r in parsed["rules"]:
         r = dict(r)
-        r.setdefault("added", today_et().isoformat())
+        if not r.get("added"):
+            r["added"] = today_s
         stored_rules = PR.add_rule(stored_rules, r)
     _set_setting(c, PR.FACTS_KEY, stored_facts)
     _set_setting(c, PR.RULES_KEY, stored_rules)
-    if parsed["facts"] or parsed["rules"]:
+    cur_ident = _setting(c, "identity", (CFG.profile or {}).get("identity"))
+    merged_ident, ident_changed = _merge_identity_fields_into_setting(cur_ident, parsed.get("identity") or {})
+    if ident_changed:
+        _set_setting(c, "identity", merged_ident)
+    if parsed["facts"] or parsed["rules"] or ident_changed:
         c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)",
                   ("", now(), "user.md sync", "%d facts / %d rules" % (before_f, before_r),
-                   "%d facts / %d rules" % (len(stored_facts), len(stored_rules)), actor))
+                   "%d facts / %d rules%s" % (len(stored_facts), len(stored_rules), " + identity" if ident_changed else ""), actor))
     c.commit()
     exported = user_md_export(c)
     return {
@@ -860,6 +1029,7 @@ def user_md_sync(c, b, actor="user-md"):
         "parsed_rules": len(parsed["rules"]),
         "total_facts": len(profile_facts(c)),
         "total_rules": len(profile_rules(c)),
+        "identity_synced": ident_changed,
         "identity_keys": sorted(parsed["identity"].keys()),
     }
 
@@ -878,15 +1048,45 @@ def load_master_resume():
             return f.read(), ex, False, True
     return "", mp, False, False
 
-def resumes_overview():
+def _has_local_desktop():
+    if os.environ.get("NJC_NO_REVEAL") == "1":
+        return False
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _can_reveal_for_client(client_ip):
+    """Reveal in file manager is only safe/useful when the browser is on the same desktop host as the server."""
+    if not _has_local_desktop():
+        return False
+    return str(client_ip or "") in ("127.0.0.1", "::1")
+
+
+def _client_resume_path(filename, tailored=True):
+    root = CFG.client_resume_root
+    if not root or not filename:
+        return None
+    if tailored:
+        return "%s/tailored/%s" % (root.rstrip("/"), os.path.basename(filename))
+    return "%s/%s" % (root.rstrip("/"), os.path.basename(filename))
+
+
+def resumes_overview(client_ip=None):
     text, path, exists, is_example = load_master_resume()
     parsed = RES.parse_master_md(text) if text else {}
+    def_path = RES.find_default_resume(RESUMES, CFG.default_resume)
     return {
         "resumes_dir": RESUMES,
+        "client_resume_root": CFG.client_resume_root or RESUMES,
         "master_path": master_resume_path(),
         "master_exists": exists,
         "is_example": is_example,
+        "default_resume": CFG.default_resume,
+        "default_resume_available": bool(def_path),
+        "default_resume_url": "/api/resumes/default?download=1" if def_path else None,
         "chrome_available": bool(RES.find_browser_binary()),
+        "can_reveal": _can_reveal_for_client(client_ip),
         "styles": list(RES.STYLES),
         "master_summary": {
             "name": parsed.get("name") or "",
@@ -906,29 +1106,42 @@ def _bundle_urls(bundle):
         fn = out.get(k)
         if fn:
             out[uk] = "/api/resumes/file/" + quote(fn)
+    if out.get("pdf_file"):
+        out["download_url"] = "/api/resumes/file/" + quote(out["pdf_file"]) + "?download=1"
+        out["client_path"] = _client_resume_path(out["pdf_file"], tailored=True)
+    elif out.get("md_file"):
+        out["client_path"] = _client_resume_path(out["md_file"], tailored=True)
     cl = out.get("cover_letter")
     if isinstance(cl, dict):
         cl2 = dict(cl)
         for k, uk in (("pdf_file", "pdf_url"), ("html_file", "html_url"), ("md_file", "md_url")):
             if cl2.get(k):
                 cl2[uk] = "/api/resumes/file/" + quote(cl2[k])
+        if cl2.get("pdf_file"):
+            cl2["download_url"] = "/api/resumes/file/" + quote(cl2["pdf_file"]) + "?download=1"
+            cl2["client_path"] = _client_resume_path(cl2["pdf_file"], tailored=True)
         out["cover_letter"] = cl2
     return out
 
-def job_resume_out(c, ref):
+def job_resume_out(c, ref, client_ip=None):
     j = job_out(c, ref, full=False)
     if not j:
         return None
     bundle = RES.load_tailored_bundle(RESUMES, ref)
     _, mp, exists, is_example = load_master_resume()
+    can_rev = _can_reveal_for_client(client_ip)
+    def_path = RES.find_default_resume(RESUMES, j.get("resume_version") or CFG.default_resume)
     if not bundle:
         return {
             "ref": ref,
             "tailored": False,
             "default_resume": j.get("resume_version") or CFG.default_resume,
+            "default_resume_url": "/api/resumes/default?download=1" if def_path else None,
+            "client_resume_root": CFG.client_resume_root or RESUMES,
             "master_exists": exists,
             "is_example": is_example,
             "chrome_available": bool(RES.find_browser_binary()),
+            "can_reveal": can_rev,
             "reveal_label": RES.reveal_label(),
             "styles": list(RES.STYLES),
         }
@@ -936,19 +1149,27 @@ def job_resume_out(c, ref):
     out["tailored"] = True
     out["master_exists"] = exists
     out["is_example"] = is_example
+    out["client_resume_root"] = CFG.client_resume_root or RESUMES
     out["chrome_available"] = bool(RES.find_browser_binary())
+    out["can_reveal"] = can_rev
     out["reveal_label"] = RES.reveal_label()
     out["styles"] = list(RES.STYLES)
     return out
 
-def tailor_job_resume(c, ref, b, actor="resume-tailor"):
-    """Tailor a per-job CV from master.md (or compile edited markdown) -> .md/.txt/.html/.pdf and update job."""
-    j = job_out(c, ref, full=False)
-    if not j:
-        return None
+def tailor_job_resume_unlocked(ref, b, actor="resume-tailor", client_ip=None):
+    """Tailor a per-job CV (+ optional cover letter) without holding _lock during headless Chromium PDF rendering."""
     b = dict(b or {})
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+            rules = profile_rules(c)
+        finally:
+            c.close()
+
     master_text, _, master_exists, is_example = load_master_resume()
-    rules = profile_rules(c)
     style = b.get("style")
     render_pdf_flag = b.get("render_pdf", True) is not False
 
@@ -968,41 +1189,63 @@ def tailor_job_resume(c, ref, b, actor="resume-tailor"):
         style = res["style"]
 
     cl = None
-    if b.get("cover_letter"):
+    want_cover = b.get("cover_letter")
+    if want_cover:
         cl = RES.tailor_cover_letter(master_text or tailored_md, j, profile=CFG.profile, rules=rules)
+    preserve_cl = (want_cover is None)
 
+    # Heavy work (Chromium headless PDF render) runs completely outside _lock!
     bundle = RES.save_tailored_bundle(
         RESUMES, j, tailored_md,
         analysis=analysis, guard=guard, style=style,
         render_pdf_file=render_pdf_flag, cover_letter=cl,
+        preserve_cover_letter=preserve_cl,
     )
-    patch = {}
-    if bundle.get("pdf_file"):
-        patch["resume_version"] = bundle["pdf_file"]
-    elif bundle.get("md_file"):
-        patch["resume_version"] = bundle["md_file"]
-    if bundle.get("cover_letter") and bundle["cover_letter"].get("pdf_file"):
-        patch["cover_letter"] = bundle["cover_letter"]["pdf_file"]
-    if patch:
-        patch_job(c, ref, patch, actor=actor)
-    cov = analysis.get("coverage_pct")
-    note = "Tailored resume %s (archetype=%s%s%s)." % (
-        bundle.get("pdf_file") or bundle.get("md_file"),
-        analysis.get("archetype") or "custom",
-        (", JD keyword match %s%%" % cov) if cov is not None else "",
-        ", guard warnings: %d" % len(guard.get("issues") or []) if not guard.get("ok") else "",
-    )
-    add_activity(c, ref, note, today_et().isoformat(), actor)
-    c.commit()
+    pdf_failed = render_pdf_flag and not bundle.get("pdf_file")
+    cl_pdf_failed = bool(want_cover and render_pdf_flag and not ((bundle.get("cover_letter") or {}).get("pdf_file")))
+
+    with _lock:
+        c = db()
+        try:
+            patch = {}
+            if bundle.get("pdf_file"):
+                patch["resume_version"] = bundle["pdf_file"]
+            elif not render_pdf_flag and bundle.get("md_file"):
+                patch["resume_version"] = bundle["md_file"]
+            if bundle.get("cover_letter") and bundle["cover_letter"].get("pdf_file"):
+                patch["cover_letter"] = bundle["cover_letter"]["pdf_file"]
+            if patch:
+                patch_job(c, ref, patch, actor=actor)
+            cov = analysis.get("coverage_pct")
+            note = "Tailored resume %s (archetype=%s%s%s%s)." % (
+                bundle.get("pdf_file") or bundle.get("md_file"),
+                analysis.get("archetype") or "custom",
+                (", JD keyword match %s%%" % cov) if cov is not None else "",
+                ", guard warnings: %d" % len(guard.get("issues") or []) if not guard.get("ok") else "",
+                ", PDF FAILED: %s" % ((bundle.get("pdf_result") or {}).get("error") or "unknown") if pdf_failed else "",
+            )
+            add_activity(c, ref, note, today_et().isoformat(), actor)
+            c.commit()
+        finally:
+            c.close()
+
     out = _bundle_urls(bundle)
     out["tailored"] = True
     out["markdown"] = tailored_md
     out["is_example_master"] = is_example
+    out["can_reveal"] = _can_reveal_for_client(client_ip)
     out["reveal_label"] = RES.reveal_label()
-    if b.get("reveal"):
+    out["pdf_error"] = (bundle.get("pdf_result") or {}).get("error") if pdf_failed else None
+    out["cover_letter_pdf_error"] = ((bundle.get("cover_letter") or {}).get("pdf_result") or {}).get("error") if cl_pdf_failed else None
+    if b.get("reveal") and _can_reveal_for_client(client_ip):
         reveal_target = bundle.get("pdf_path") or bundle.get("md_path")
         out["revealed"] = _safe_reveal_tailored(reveal_target)
     return out
+
+
+def tailor_job_resume(c, ref, b, actor="resume-tailor"):
+    """Backwards-compatible wrapper used by direct unit tests."""
+    return tailor_job_resume_unlocked(ref, b, actor=actor, client_ip="127.0.0.1")
 
 
 def _safe_reveal_tailored(target_path):
@@ -1014,11 +1257,19 @@ def _safe_reveal_tailored(target_path):
     return RES.reveal_in_file_manager(target_real)
 
 
-def reveal_job_resume(c, ref, b=None):
-    """Reveal the tailored CV (or cover letter) for `ref` in the OS file manager."""
+def reveal_job_resume(c, ref, b=None, client_ip=None):
+    """Reveal the tailored CV (or cover letter) for `ref` in the local OS file manager (loopback desktop only)."""
     j = job_out(c, ref, full=False)
     if not j:
         return None
+    if client_ip is not None and not _can_reveal_for_client(client_ip):
+        return {
+            "ok": False,
+            "skipped": True,
+            "remote": True,
+            "error": "Server is remote or headless; use Download PDF or open the shared folder on your client.",
+            "label": RES.reveal_label(),
+        }
     bundle = RES.load_tailored_bundle(RESUMES, ref)
     if not bundle:
         return {"ok": False, "missing": True, "error": "No tailored CV for %s yet." % ref, "label": RES.reveal_label()}
@@ -1026,61 +1277,248 @@ def reveal_job_resume(c, ref, b=None):
     target = None
     if b.get("target") == "cover_letter":
         cl = bundle.get("cover_letter") or {}
-        target = cl.get("pdf_path") or (os.path.join(RESUMES, "tailored", cl["md_file"]) if cl.get("md_file") else None)
+        target = cl.get("pdf_path") or cl.get("md_path")
     else:
         target = bundle.get("pdf_path") or bundle.get("md_path")
     return _safe_reveal_tailored(target)
 
-def crawl_job_ats(c, ref, b, actor="ats-crawler"):
-    """Fetch live status, full JD, and form questions from official Greenhouse/Ashby/Lever public APIs."""
-    j = job_out(c, ref, full=False)
-    if not j:
-        return None
+
+def _pick_ats_url(j, override_url=None):
+    """Prefer a direct supported ATS URL between override, apply_url, and posting_url."""
+    cands = [str(override_url or "").strip(), str(j.get("apply_url") or "").strip(), str(j.get("posting_url") or "").strip()]
+    for u in cands:
+        if u and ATS.parse_ats_url(u, company=j.get("company")):
+            return u
+    for u in cands:
+        if u:
+            return u
+    return ""
+
+
+def crawl_job_ats_unlocked(ref, b, actor="ats-crawler"):
+    """Fetch live status, full JD, and form questions without holding _lock during network I/O."""
     b = dict(b or {})
-    url = str(b.get("url") or j.get("apply_url") or j.get("posting_url") or "").strip()
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+        finally:
+            c.close()
+
+    url = _pick_ats_url(j, b.get("url"))
     if not url:
         return {"ref": ref, "supported": False, "error": "Job has no apply_url or posting_url"}
     res = ATS.fetch_posting(url, company=j.get("company"))
     res["ref"] = ref
     if not res.get("supported"):
         return res
-    if res.get("live") is False:
-        add_activity(c, ref, "ATS check (%s): %s" % (res.get("ats"), res.get("closed_reason") or "not found"), today_et().isoformat(), actor)
-        if b.get("close_if_gone") and j.get("status") == "To apply":
-            patch_job(c, ref, {"status": "Closed", "closed_reason": res.get("closed_reason") or "Not accepting applications"}, actor=actor)
-            res["closed"] = True
-        c.commit()
-        return res
-    if res.get("live") is True:
-        patch = {"crawled_at": now(), "ats": res.get("ats") or j.get("ats")}
-        if res.get("jd"):
-            patch["jd"] = res["jd"]
-        if res.get("questions"):
-            patch["questions"] = res["questions"]
-        if res.get("location") and not j.get("location"):
-            patch["location"] = res["location"]
-        if res.get("remote") and not j.get("remote"):
-            patch["remote"] = res["remote"]
-        if res.get("comp") and not j.get("comp"):
-            patch["comp"] = res["comp"]
-        if res.get("employment_type") and not j.get("employment_type"):
-            patch["employment_type"] = res["employment_type"]
-        if res.get("apply_url") and not j.get("apply_url"):
-            patch["apply_url"] = res["apply_url"]
-        patch_job(c, ref, patch, actor=actor)
-        ensure_custom_answers(c, ref, force=bool(b.get("refresh_answers", True)), actor=actor)
-        add_activity(c, ref, "Crawled live %s posting (%d chars JD, %d form questions)." % (
-            res.get("ats"), len(res.get("jd") or ""), len(res.get("questions") or [])
-        ), today_et().isoformat(), actor)
-        c.commit()
-        res["questions_count"] = len(res.get("questions") or [])
-        res["jd_chars"] = len(res.get("jd") or "")
+
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+            if res.get("live") is False:
+                add_activity(c, ref, "ATS check (%s): %s" % (res.get("ats"), res.get("closed_reason") or "not found"), today_et().isoformat(), actor)
+                if b.get("close_if_gone") and j.get("status") == "To apply":
+                    patch_job(c, ref, {"status": "Closed", "closed_reason": res.get("closed_reason") or "Not accepting applications"}, actor=actor)
+                    res["closed"] = True
+                c.commit()
+                return res
+            if res.get("live") is True:
+                patch = {"crawled_at": now(), "ats": res.get("ats") or j.get("ats")}
+                if res.get("jd"):
+                    patch["jd"] = res["jd"]
+                if res.get("questions"):
+                    patch["questions"] = res["questions"]
+                if res.get("location") and not j.get("location"):
+                    patch["location"] = res["location"]
+                if res.get("remote") and not j.get("remote"):
+                    patch["remote"] = res["remote"]
+                if res.get("comp") and not j.get("comp"):
+                    patch["comp"] = res["comp"]
+                if res.get("employment_type") and not j.get("employment_type"):
+                    patch["employment_type"] = res["employment_type"]
+                if res.get("apply_url") and not j.get("apply_url"):
+                    patch["apply_url"] = res["apply_url"]
+                patch_job(c, ref, patch, actor=actor)
+                ensure_custom_answers(c, ref, force=bool(b.get("refresh_answers", False)), actor=actor)
+                add_activity(c, ref, "Crawled live %s posting (%d chars JD, %d form questions)." % (
+                    res.get("ats"), len(res.get("jd") or ""), len(res.get("questions") or [])
+                ), today_et().isoformat(), actor)
+                c.commit()
+                res["questions_count"] = len(res.get("questions") or [])
+                res["jd_chars"] = len(res.get("jd") or "")
+        finally:
+            c.close()
     return res
+
+
+def probe_job_form_unlocked(ref, b, actor="form-probe"):
+    """Pre-connect to ANY public job URL to detect real ATS, redirects, form fields, blockers & hand-fill verdict."""
+    b = dict(b or {})
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+        finally:
+            c.close()
+
+    url = _pick_ats_url(j, b.get("url"))
+    if not url:
+        return {"ref": ref, "ok": False, "fill_mode": "hand_fill", "hand_fill_reasons": ["Job has no apply_url or posting_url"]}
+
+    probe = ATS.probe_application_form(url, company=j.get("company"))
+    probe["ref"] = ref
+    probe["probed_at"] = now()
+    stored_probe = {k: v for k, v in probe.items() if k not in ("jd", "questions", "crawl")}
+
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+            patch = {"form_probe": stored_probe, "crawled_at": now()}
+            if probe.get("ats"):
+                patch["ats"] = probe["ats"]
+            if probe.get("jd"):
+                patch["jd"] = probe["jd"]
+            if probe.get("questions"):
+                patch["questions"] = probe["questions"]
+            if probe.get("discovered_apply_url"):
+                patch["apply_url"] = probe["discovered_apply_url"]
+            elif (probe.get("crawl") or {}).get("apply_url") and not j.get("apply_url"):
+                patch["apply_url"] = probe["crawl"]["apply_url"]
+            if probe.get("fill_mode") == "hand_fill" and probe.get("hand_fill_reasons"):
+                patch["hand_fill_needed"] = True
+                patch["hand_fill_reason"] = "; ".join(probe["hand_fill_reasons"][:2])
+            elif probe.get("fill_mode") == "auto_ready" and j.get("hand_fill_needed"):
+                # Don't silently clear a real runtime autofill failure from last_fill_report.
+                if not (isinstance(j.get("last_fill_report"), dict) and not j["last_fill_report"].get("ok")):
+                    patch["hand_fill_needed"] = False
+                    patch["hand_fill_reason"] = ""
+            if probe.get("live") is False and b.get("close_if_gone") and j.get("status") == "To apply":
+                patch["status"] = "Closed"
+                patch["closed_reason"] = probe.get("closed_reason") or "Not accepting applications"
+                probe["closed"] = True
+            patch_job(c, ref, patch, actor=actor)
+            ensure_custom_answers(c, ref, force=False, actor=actor)
+            summary = "Pre-connect probe (%s, %s): %d form fields, mode=%s%s." % (
+                probe.get("ats") or "unknown ATS",
+                probe.get("method") or "probe",
+                probe.get("questions_count") or 0,
+                probe.get("fill_mode") or "unknown",
+                (" — " + "; ".join(probe["hand_fill_reasons"][:2])) if probe.get("hand_fill_reasons") else "",
+            )
+            add_activity(c, ref, summary, today_et().isoformat(), actor)
+            c.commit()
+        finally:
+            c.close()
+    return probe
+
+
+def record_fill_report(c, ref, b, actor="extension"):
+    """Record live autofill outcome and FAIL LOUDLY (flagging hand_fill_needed) on any error, blocker, or failure."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    b = dict(b or {})
+    filled = b.get("filled") if isinstance(b.get("filled"), list) else []
+    uploaded = b.get("uploaded") if isinstance(b.get("uploaded"), list) else []
+    failed = b.get("failed") if isinstance(b.get("failed"), list) else []
+    skipped = b.get("skipped") if isinstance(b.get("skipped"), list) else []
+    unmatched_req = b.get("unmatched_required") if isinstance(b.get("unmatched_required"), list) else []
+    blockers = b.get("blockers") if isinstance(b.get("blockers"), list) else []
+    if b.get("blocker"):
+        blockers = list(blockers) + [{"kind": str(b["blocker"]), "detail": str(b.get("detail") or b["blocker"])}]
+    human_gates = b.get("human_gates") if isinstance(b.get("human_gates"), list) else []
+    page_url = str(b.get("url") or b.get("page_url") or j.get("apply_url") or "").strip()
+
+    reasons = []
+    for bl in blockers:
+        if isinstance(bl, dict):
+            reasons.append("Blocker (%s): %s" % (bl.get("kind") or "gate", bl.get("detail") or "manual action required"))
+        else:
+            reasons.append("Blocker: %s" % bl)
+    for f in failed:
+        if isinstance(f, dict):
+            reasons.append("Failed field '%s': %s" % (f.get("label") or f.get("name") or "?", f.get("error") or "verification failed"))
+        else:
+            reasons.append("Failed: %s" % f)
+    for u in unmatched_req:
+        if isinstance(u, dict):
+            reasons.append("Unmatched required '%s'" % (u.get("label") or u.get("name") or "?"))
+        else:
+            reasons.append("Unmatched required '%s'" % u)
+    if b.get("error"):
+        reasons.append(str(b["error"]))
+    if not filled and not uploaded and not reasons:
+        reasons.append("Autofill filled 0 fields and uploaded 0 files on %s" % (page_url or "form"))
+
+    strict_ok = (b.get("ok") is not False) and not reasons
+    report = {
+        "ok": strict_ok,
+        "at": now(),
+        "actor": actor,
+        "url": page_url,
+        "ats": str(b.get("ats") or j.get("ats") or ""),
+        "filled_count": len(filled),
+        "uploaded_count": len(uploaded),
+        "failed_count": len(failed),
+        "skipped_count": len(skipped),
+        "unmatched_required_count": len(unmatched_req),
+        "filled": filled[:80],
+        "uploaded": uploaded[:10],
+        "failed": failed[:40],
+        "unmatched_required": unmatched_req[:40],
+        "blockers": blockers[:10],
+        "human_gates": human_gates[:20],
+        "reasons": reasons[:20],
+        "screenshot": b.get("screenshot"),
+        "submitted": False,
+    }
+    patch = {
+        "last_fill_report": report,
+        "hand_fill_needed": not strict_ok,
+        "hand_fill_reason": "; ".join(reasons[:3]) if not strict_ok else "",
+    }
+    if strict_ok:
+        gate_note = " (%d consent/human gates to check)" % len(human_gates) if human_gates else ""
+        patch["next_action"] = "Review filled form%s and click Submit" % gate_note
+        act_msg = "Autofill READY for review (%s): attached [%s], filled & verified %d fields%s. Stopped before Submit." % (
+            report["ats"] or page_url,
+            ", ".join(str(u.get("file") or u.get("label") or "") for u in uploaded if isinstance(u, dict)) or "none",
+            len(filled),
+            gate_note,
+        )
+    else:
+        patch["next_action"] = "HAND FILL NEEDED: " + "; ".join(reasons[:2])[:260]
+        act_msg = "AUTOFILL FAILED — HAND FILL NEEDED (%s): %s (filled %d, uploaded %d, failed %d, unmatched required %d)." % (
+            report["ats"] or page_url,
+            "; ".join(reasons[:4]),
+            len(filled),
+            len(uploaded),
+            len(failed),
+            len(unmatched_req),
+        )
+    patch_job(c, ref, patch, actor=actor)
+    add_activity(c, ref, act_msg, today_et().isoformat(), actor)
+    c.commit()
+    return {"ok": strict_ok, "hand_fill_needed": not strict_ok, "reasons": reasons, "report": report, "job": job_out(c, ref)}
+
 
 def job_packet_out(c, ref):
     j = job_out(c, ref, full=False)
     if not j:
         return None
+    pol = CP.company_policy(c, all_jobs(c, light=True), today=today_et())
+    CP.annotate_jobs([j], pol)
     bundle = RES.load_tailored_bundle(RESUMES, ref)
     ans_lib = [answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question")]
     return AF.build_packet(
@@ -1094,37 +1532,107 @@ def job_packet_out(c, ref):
         cfg=CFG,
     )
 
-def prepare_job_full(c, ref, b, actor="auto-prep"):
-    """One-call deep prep: ATS live crawl -> tailored CV (+ optional cover letter) -> custom answers -> autofill packet."""
-    j = job_out(c, ref, full=False)
-    if not j:
-        return None
+
+def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
+    """One-call deep prep: live ATS/form probe -> tailored CV + Cover Letter PDFs -> custom answers -> autofill packet."""
     b = dict(b or {})
+    with _lock:
+        c = db()
+        try:
+            j = job_out(c, ref, full=False)
+            if not j:
+                return None
+        finally:
+            c.close()
+
     crawl_res = None
+    live_state = None
     if b.get("crawl", True):
-        if b.get("force_crawl") or not (j.get("jd") and j.get("questions")):
-            crawl_res = crawl_job_ats(c, ref, {"close_if_gone": bool(b.get("close_if_gone")), "refresh_answers": False}, actor=actor)
-            if crawl_res and crawl_res.get("live") is False:
-                return {"ref": ref, "live": False, "crawl": crawl_res, "job": job_out(c, ref)}
-    ensure_custom_answers(c, ref, force=bool(b.get("force_answers", True)), actor=actor)
-    c.commit()
+        if b.get("force_crawl") or not (j.get("jd") and j.get("questions") and j.get("form_probe")):
+            crawl_res = probe_job_form_unlocked(ref, {"close_if_gone": bool(b.get("close_if_gone"))}, actor=actor)
+            live_state = crawl_res.get("live") if isinstance(crawl_res, dict) else None
+            if live_state is False:
+                with _lock:
+                    c = db()
+                    try:
+                        return {"ref": ref, "live": False, "crawl": crawl_res, "job": job_out(c, ref)}
+                    finally:
+                        c.close()
+
+    with _lock:
+        c = db()
+        try:
+            # Default force_answers=False so hand-edited custom answers are NEVER silently clobbered!
+            ensure_custom_answers(c, ref, force=bool(b.get("force_answers", False)), actor=actor)
+            c.commit()
+        finally:
+            c.close()
+
     resume_res = None
     if b.get("tailor", True):
-        resume_res = tailor_job_resume(c, ref, {
+        # Default cover_letter=True so pressing Prepare/Apply builds BOTH tailored CV PDF & tailored Cover Letter PDF!
+        resume_res = tailor_job_resume_unlocked(ref, {
             "style": b.get("style"),
-            "cover_letter": bool(b.get("cover_letter")),
+            "cover_letter": b.get("cover_letter", True) is not False,
             "render_pdf": b.get("render_pdf", True) is not False,
             "reveal": bool(b.get("reveal")),
-        }, actor=actor)
-    packet = job_packet_out(c, ref)
+        }, actor=actor, client_ip=client_ip)
+
+    with _lock:
+        c = db()
+        try:
+            packet = job_packet_out(c, ref)
+            job_full = job_out(c, ref)
+        finally:
+            c.close()
+
+    errors = []
+    if resume_res and resume_res.get("pdf_error"):
+        errors.append("CV PDF failed: " + str(resume_res["pdf_error"]))
+    if resume_res and resume_res.get("cover_letter_pdf_error"):
+        errors.append("Cover letter PDF failed: " + str(resume_res["cover_letter_pdf_error"]))
+    if packet and packet.get("hand_fill_needed") and packet.get("hand_fill_reasons"):
+        errors.extend(packet["hand_fill_reasons"])
+
     return {
         "ref": ref,
-        "live": True,
+        "ok": not (resume_res and (resume_res.get("pdf_error") or resume_res.get("cover_letter_pdf_error"))),
+        "live": True if live_state is None else live_state,
+        "live_checked": bool(crawl_res),
+        "live_status": ("live" if live_state is True else "closed" if live_state is False else "unchecked"),
+        "errors": errors,
         "crawl": crawl_res,
         "resume": resume_res,
         "packet": packet,
-        "job": job_out(c, ref),
+        "job": job_full,
     }
+
+
+def build_extension_zip(server_url):
+    """Build a ready-to-load Chrome/Chromium MV3 extension zip pre-configured with `server_url`."""
+    ext_dir = os.path.join(CFG.repo_dir, "extension")
+    if not os.path.isdir(ext_dir):
+        return None
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for dirpath, dirnames, filenames in os.walk(ext_dir):
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".")]
+            for fn in sorted(filenames):
+                if fn.startswith(".") or fn == "config.json":
+                    continue
+                fp = os.path.join(dirpath, fn)
+                rel = os.path.relpath(fp, ext_dir).replace(os.sep, "/")
+                zf.write(fp, "nixnet-autofill-extension/" + rel)
+        cfg_blob = json.dumps({
+            "server_url": server_url.rstrip("/"),
+            "app_name": CFG.app_name,
+            "vault": CFG.identity_vault,
+            "client_resume_root": CFG.client_resume_root,
+            "generated_at": now(),
+            "version": VERSION,
+        }, indent=2) + "\n"
+        zf.writestr("nixnet-autofill-extension/config.json", cfg_blob)
+    return buf.getvalue()
 
 
 def patch_job(c, ref, body, actor="web"):
@@ -1241,8 +1749,12 @@ def stats(c):
                          "next_action": j.get("next_action") or ""}
                         for j in jobs if (j.get("follow_up") or j.get("next_action")) and j.get("status") not in ("Rejected", "Closed", "Withdrawn")],
                        key=lambda x: (0 if x["at"] else 1, x["at"]))
-    stale = [ {"ref": j["ref"], "company": j.get("company"), "role": j.get("role"), "date_applied": j.get("date_applied")} for j in jobs
-              if j.get("status") == "Applied" and j.get("date_applied") and (today_d - datetime.date.fromisoformat(j["date_applied"][:10])).days >= 10 ]
+    stale = []
+    for j in jobs:
+        if j.get("status") == "Applied" and j.get("date_applied"):
+            da = parse_iso_date(j.get("date_applied"))
+            if da and (today_d - da).days >= 10:
+                stale.append({"ref": j["ref"], "company": j.get("company"), "role": j.get("role"), "date_applied": j.get("date_applied")})
     pol = CP.company_policy(c, jobs, today=today_d)
     queued = pol["queued_to_apply"]
     paused = pol["paused_to_apply"]
@@ -1286,15 +1798,19 @@ def stats(c):
         "real_jobs": len(real_jobs),
         "real_applied": sum(1 for j in real_jobs if j.get("date_applied")),
     }
+    hand_fill_n = sum(1 for j in jobs if j.get("status") == "To apply" and j.get("hand_fill_needed"))
     return {"total": len(jobs), "by_status": by_status, "by_source": by_source, "per_day": per_day, "today": today,
             "app_name": disp["app_name"], "display_name": disp["display_name"], "legal_name": disp["legal_name"],
             "brand": disp["brand"], "identity_vault": disp["identity_vault"], "assistant_name": disp["assistant_name"],
             "first_name": disp["first_name"], "logo": disp["logo"], "favicon": disp["favicon"],
-            "default_resume": disp["default_resume"], "resume_note": disp["resume_note"], "timezone_label": disp["timezone_label"],
+            "default_resume": disp["default_resume"], "resume_note": disp["resume_note"],
+            "client_resume_root": disp["client_resume_root"], "public_url": disp["public_url"],
+            "timezone_label": disp["timezone_label"],
             "applied_today": per_day.get(today, 0), "goal": goal, "streak": streak, "funnel": funnel,
             "upcoming": upcoming, "followups": followups, "stale": stale, "statuses": STATUSES, "version": VERSION,
             "no_response_days": CFG.no_response_days,
             "queued_to_apply": queued, "paused_to_apply": paused, "stretch_to_apply": stretch_n,
+            "hand_fill_needed": hand_fill_n,
             "policy_banners": pol["banners"],
             "applied_all_time": applied_all_time,
             "census": census, "census_sum": census_sum, "setup": setup,
@@ -1418,7 +1934,8 @@ def ics_for(j):
     except ValueError:
         return None
     if start.tzinfo is None:
-        start = start.astimezone()
+        tz = CFG.zoneinfo()
+        start = start.replace(tzinfo=tz) if tz is not None else start.astimezone()
     mins = int(j.get("interview_minutes") or 30)
     end = start + datetime.timedelta(minutes=mins)
     f = lambda t: t.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1434,11 +1951,36 @@ CSV_COLS = ["ref", "queue_rank", "company", "role", "status", "hot", "due_at", "
             "posted", "apply_url", "posting_url", "date_applied", "gmail_receipt_url", "interview_at", "follow_up", "next_action", "hold_reason", "onepassword_identity",
             "resume_version", "cover_letter", "contacts", "notes"]
 
+def _csv_cell(v):
+    if isinstance(v, (list, dict)):
+        s = json.dumps(v)
+    elif v is None:
+        return ""
+    else:
+        s = str(v)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "NixNetJobCommand/" + VERSION
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (now(), fmt % args))
+
+    def _client_ip(self):
+        return (self.client_address[0] if self.client_address else "") or ""
+
+    def _server_base_url(self):
+        if CFG.public_url:
+            return CFG.public_url
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return "http://127.0.0.1:%d" % PORT
+        origin = (self.headers.get("Origin") or "").strip()
+        scheme = "https" if origin.lower().startswith("https://") else "http"
+        return "%s://%s" % (scheme, host)
 
     def send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(body, (dict, list)):
@@ -1451,11 +1993,29 @@ class H(BaseHTTPRequestHandler):
         extra = dict(extra or {})
         self.send_header("Cache-Control", extra.pop("Cache-Control", "no-store"))
         self.send_header("X-Content-Type-Options", "nosniff")
+        cors = cors_origin_for(self.headers)
+        if cors:
+            extra.setdefault("Access-Control-Allow-Origin", cors)
+            extra.setdefault("Vary", "Origin")
         for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD" and body:
             self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        if self.refuse(True):
+            return
+        cors = cors_origin_for(self.headers)
+        extra = {
+            "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Actor, Accept",
+            "Access-Control-Max-Age": "600",
+        }
+        if cors:
+            extra["Access-Control-Allow-Origin"] = cors
+            extra["Vary"] = "Origin"
+        self.send(204, b"", "text/plain; charset=utf-8", extra)
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1497,7 +2057,7 @@ class H(BaseHTTPRequestHandler):
 
     @staticmethod
     def _static_file(path):
-        """The file for a URL path, or None. The overlay folder (config static_overlay) shadows the app folder."""
+        """The file for a URL path, or None. Uses realpath so symlinks cannot escape the static roots."""
         rel = path.split("?", 1)[0].strip("/") or "index.html"
         if os.path.splitext(rel)[1]:
             names = [rel]                                   # /app.js, /logo.svg, /404.html
@@ -1505,9 +2065,9 @@ class H(BaseHTTPRequestHandler):
             names = [rel + ".html", os.path.join(rel, "index.html")]   # /queue -> queue.html or queue/index.html
         roots = [r for r in (CFG.static_overlay, STATIC) if r]
         for root in roots:
-            base = os.path.normpath(root)
+            base = os.path.realpath(root)
             for n in names:
-                cand = os.path.normpath(os.path.join(base, n))
+                cand = os.path.realpath(os.path.join(base, n))
                 if cand.startswith(base + os.sep) and os.path.isfile(cand):
                     return cand
         return None
@@ -1528,6 +2088,58 @@ class H(BaseHTTPRequestHandler):
             return
         u = urlparse(self.path); p = u.path; q = parse_qs(u.query)
         try:
+            # Serve static assets, screenshots, resume files, and extension zip without holding the DB lock.
+            if not p.startswith("/api/"):
+                m = re.match(r"^/shots/([A-Za-z0-9\-_.]+)$", p)
+                if m:
+                    base = os.path.realpath(SHOTS)
+                    fp = os.path.realpath(os.path.join(base, m.group(1)))
+                    if fp.startswith(base + os.sep) and os.path.isfile(fp):
+                        ct = "image/png" if fp.endswith(".png") else "image/jpeg" if fp.endswith((".jpg", ".jpeg")) else "image/webp" if fp.endswith(".webp") else "application/octet-stream"
+                        with open(fp, "rb") as _f:
+                            return self.send(200, _f.read(), ct)
+                    return self.send(404, {"error": "no file"})
+                return self.static(p)
+            if p == "/api/extension/bundle.zip":
+                blob = build_extension_zip(self._server_base_url())
+                if not blob:
+                    return self.send(404, {"error": "extension folder not found on server"})
+                return self.send(200, blob, "application/zip", {"Content-Disposition": "attachment; filename=nixnet-autofill-extension.zip"})
+            if p == "/api/resumes/default":
+                fp = RES.find_default_resume(RESUMES, CFG.default_resume)
+                if not fp:
+                    return self.send(404, {"error": "default resume %r not found in %s" % (CFG.default_resume, RESUMES)})
+                fn = os.path.basename(fp)
+                dl = (q.get("download") or ["0"])[0] in ("1", "true", "yes")
+                hdrs = {"Content-Disposition": 'attachment; filename="%s"' % fn} if dl else None
+                with open(fp, "rb") as _f:
+                    return self.send(200, _f.read(), "application/pdf", hdrs)
+            m_rf = re.match(r"^/api/resumes/file/([A-Za-z0-9][A-Za-z0-9._\-]{0,160})$", p)
+            if m_rf:
+                fn = m_rf.group(1)
+                base = os.path.realpath(os.path.join(RESUMES, "tailored"))
+                fp = os.path.realpath(os.path.join(base, fn))
+                ext = os.path.splitext(fn)[1].lower()
+                if fp.startswith(base + os.sep) and ext in (".pdf", ".html", ".md", ".txt") and os.path.isfile(fp):
+                    ct = {
+                        ".pdf": "application/pdf",
+                        ".html": "text/html; charset=utf-8",
+                        ".md": "text/markdown; charset=utf-8",
+                        ".txt": "text/plain; charset=utf-8",
+                    }[ext]
+                    hdrs = {}
+                    if ext == ".html":
+                        hdrs["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+                    if (q.get("download") or ["0"])[0] in ("1", "true", "yes"):
+                        hdrs["Content-Disposition"] = 'attachment; filename="%s"' % fn
+                    with open(fp, "rb") as _f:
+                        return self.send(200, _f.read(), ct, hdrs or None)
+                return self.send(404, {"error": "resume file not found"})
+            if p == "/api/onepassword/status":
+                probe = (q.get("probe") or ["0"])[0] in ("1", "true", "yes")
+                st = OP.status(CFG.identity_vault, probe_vault=probe)
+                st["client_sync_command"] = OP.client_sync_command(self._server_base_url(), CFG.identity_vault)
+                return self.send(200, st)
             with _lock:
                 c = db()
                 try:
@@ -1535,17 +2147,21 @@ class H(BaseHTTPRequestHandler):
                 finally:
                     c.close()
         except Exception as e:
-            self.send(500, {"error": str(e)})
+            sys.stderr.write("%s GET %s error: %s\n%s\n" % (now(), p, e, traceback.format_exc()))
+            self.send(500, {"error": "internal server error"})
 
     def route_get(self, c, p, q):
         if p == "/api/health":
             disp = CFG.display()
             payload = {"ok": True, "version": VERSION, "app_name": disp["app_name"], "display_name": disp["display_name"],
-                       "jobs": c.execute("SELECT count(*) FROM jobs").fetchone()[0], "time": now(), "contacts_live": crustdata_live_available()}
+                       "jobs": c.execute("SELECT count(*) FROM jobs").fetchone()[0], "time": now(),
+                       "contacts_live": crustdata_live_available(),
+                       "resumes_dir": RESUMES, "client_resume_root": CFG.client_resume_root or RESUMES,
+                       "public_url": CFG.public_url or self._server_base_url()}
             return self.send(200, payload)
         if p == "/api/jobs":
             jobs = all_jobs(c, light=q.get("full", ["0"])[0] != "1")
-            pol = CP.company_policy(c, jobs)
+            pol = CP.company_policy(c, jobs, today=today_et())
             CP.annotate_jobs(jobs, pol)
             st = q.get("status", [None])[0]
             if st:
@@ -1557,11 +2173,30 @@ class H(BaseHTTPRequestHandler):
                 jobs = [j for j in jobs if is_stretch(j)]
             elif stretch_q in ("0", "false") and "stretch" in q:
                 jobs = [j for j in jobs if not is_stretch(j)]
+            hf_q = (q.get("hand_fill") or [""])[0]
+            if hf_q in ("1", "true", "yes"):
+                jobs = [j for j in jobs if j.get("hand_fill_needed")]
+            elif hf_q in ("0", "false"):
+                jobs = [j for j in jobs if not j.get("hand_fill_needed")]
             return self.send(200, jobs)
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)$", p)
         if m:
             j = job_out(c, m.group(1))
             return self.send(200, j) if j else self.send(404, {"error": "not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/onepassword$", p)
+        if m:
+            j = job_out(c, m.group(1), full=False)
+            if not j:
+                return self.send(404, {"error": "not found"})
+            ident = AF.build_identity_map(j, CFG.profile, _setting(c, "identity", None), cfg=CFG)
+            logins = OP.find_portal_logins(j.get("apply_url") or j.get("posting_url"), j.get("company") or "")
+            return self.send(200, {
+                "ref": j["ref"],
+                "vault": CFG.identity_vault,
+                "name_mode": ident["name_mode"],
+                "identity": ident["onepassword_identity"],
+                "portal_logins": logins,
+            })
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/ics$", p)
         if m:
             j = job_out(c, m.group(1), full=False)
@@ -1593,29 +2228,13 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, _f.read(), "text/markdown; charset=utf-8")
             return self.send(200, user_md_render(c), "text/markdown; charset=utf-8")
         if p == "/api/resumes":
-            return self.send(200, resumes_overview())
+            return self.send(200, resumes_overview(client_ip=self._client_ip()))
         if p == "/api/resumes/master":
             text, path, exists, is_example = load_master_resume()
             return self.send(200, {"path": path, "exists": exists, "is_example": is_example, "markdown": text})
-        m = re.match(r"^/api/resumes/file/([A-Za-z0-9][A-Za-z0-9._\-]{0,160})$", p)
-        if m:
-            fn = m.group(1)
-            base = os.path.normpath(os.path.join(RESUMES, "tailored"))
-            fp = os.path.normpath(os.path.join(base, fn))
-            ext = os.path.splitext(fn)[1].lower()
-            if fp.startswith(base + os.sep) and ext in (".pdf", ".html", ".md", ".txt") and os.path.isfile(fp):
-                ct = {
-                    ".pdf": "application/pdf",
-                    ".html": "text/html; charset=utf-8",
-                    ".md": "text/markdown; charset=utf-8",
-                    ".txt": "text/plain; charset=utf-8",
-                }[ext]
-                with open(fp, "rb") as _f:
-                    return self.send(200, _f.read(), ct)
-            return self.send(404, {"error": "resume file not found"})
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume$", p)
         if m:
-            r = job_resume_out(c, m.group(1))
+            r = job_resume_out(c, m.group(1), client_ip=self._client_ip())
             return self.send(200, r) if r else self.send(404, {"error": "not found"})
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/packet$", p)
         if m:
@@ -1627,7 +2246,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, progress(c))
         if p == "/api/company-policy":
             jobs = all_jobs(c)
-            return self.send(200, CP.company_policy(c, jobs))
+            return self.send(200, CP.company_policy(c, jobs, today=today_et()))
         if p == "/api/answers":
             return self.send(200, [answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question")])
         if p == "/api/alerts/seen":
@@ -1642,11 +2261,19 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/history":
             return self.send(200, [dict(r) for r in c.execute("SELECT * FROM history ORDER BY id DESC LIMIT 500")])
         if p == "/api/settings":
-            return self.send(200, {r["k"]: json.loads(r["v"]) for r in c.execute("SELECT k,v FROM settings")})
+            out_s = {}
+            for r in c.execute("SELECT k,v FROM settings"):
+                try:
+                    out_s[r["k"]] = json.loads(r["v"])
+                except Exception:
+                    out_s[r["k"]] = r["v"]
+            return self.send(200, out_s)
         if p == "/api/export.json":
-            data = {"exported_at": now(), "version": VERSION, "jobs": [job_out(c, j["ref"]) for j in all_jobs(c)],
+            jobs_light = all_jobs(c, light=True)
+            pol = CP.company_policy(c, jobs_light, today=today_et())
+            data = {"exported_at": now(), "version": VERSION, "jobs": [job_out(c, j["ref"], full=True, policy=pol) for j in jobs_light],
                     "answers": [answer_row(r) for r in c.execute("SELECT * FROM answers")], "feedback": [dict(r) for r in c.execute("SELECT * FROM feedback")]}
-            return self.send(200, json.dumps(data, indent=1), "application/json", {"Content-Disposition": "attachment; filename=nixnet-job-command-%s.json" % datetime.date.today()})
+            return self.send(200, json.dumps(data, indent=1), "application/json", {"Content-Disposition": "attachment; filename=nixnet-job-command-%s.json" % today_et().isoformat()})
         if p == "/api/export.md":
             # One role as Markdown (?ref=J-001), or every role in one download.
             ref = (q.get("ref") or [""])[0]
@@ -1656,21 +2283,13 @@ class H(BaseHTTPRequestHandler):
                     return self.send(404, {"error": "not found"})
                 return self.send(200, MD.job_to_md(j), "text/markdown; charset=utf-8")
             text = "\n\n".join("<!-- file: %s -->\n%s" % (name, body) for name, body in markdown_files(c).items())
-            return self.send(200, text, "text/markdown; charset=utf-8", {"Content-Disposition": "attachment; filename=nixnet-job-command-%s.md" % datetime.date.today()})
+            return self.send(200, text, "text/markdown; charset=utf-8", {"Content-Disposition": "attachment; filename=nixnet-job-command-%s.md" % today_et().isoformat()})
         if p == "/api/export.csv":
             buf = io.StringIO(); w = csv.writer(buf); w.writerow(CSV_COLS)
             for j in all_jobs(c):
-                w.writerow([j.get(k) if not isinstance(j.get(k), (list, dict)) else json.dumps(j.get(k)) for k in CSV_COLS])
-            return self.send(200, buf.getvalue(), "text/csv; charset=utf-8", {"Content-Disposition": "attachment; filename=nixnet-job-command-%s.csv" % datetime.date.today()})
-        m = re.match(r"^/shots/([A-Za-z0-9\-_.]+)$", p)
-        if m:
-            fp = os.path.join(SHOTS, m.group(1))
-            if os.path.isfile(fp):
-                ct = "image/png" if fp.endswith(".png") else "image/jpeg" if fp.endswith((".jpg", ".jpeg")) else "image/webp" if fp.endswith(".webp") else "application/octet-stream"
-                with open(fp, "rb") as _f:
-                    return self.send(200, _f.read(), ct)
-            return self.send(404, {"error": "no file"})
-        return self.static(p)
+                w.writerow([_csv_cell(j.get(k)) for k in CSV_COLS])
+            return self.send(200, buf.getvalue(), "text/csv; charset=utf-8", {"Content-Disposition": "attachment; filename=nixnet-job-command-%s.csv" % today_et().isoformat()})
+        return self.send(404, {"error": "no route"})
 
     def do_POST(self):
         self.mutate("POST")
@@ -1711,6 +2330,26 @@ class H(BaseHTTPRequestHandler):
             return self.send(400, {"error": "bad json: %s" % e})
         actor = self.headers.get("X-Actor") or "web"
         try:
+            # Long-running endpoints run network/Chromium work WITHOUT holding _lock so concurrent clients stay fast.
+            if method == "POST":
+                m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume/tailor$", p)
+                if m:
+                    r = tailor_job_resume_unlocked(m.group(1), b, actor=actor, client_ip=self._client_ip())
+                    return self.send(200, r) if r else self.send(404, {"error": "not found"})
+                m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/crawl$", p)
+                if m:
+                    r = crawl_job_ats_unlocked(m.group(1), b, actor=actor)
+                    return self.send(200, r) if r else self.send(404, {"error": "not found"})
+                m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/probe$", p)
+                if m:
+                    r = probe_job_form_unlocked(m.group(1), b, actor=actor)
+                    return self.send(200, r) if r else self.send(404, {"error": "not found"})
+                m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/prepare$", p)
+                if m:
+                    r = prepare_job_full_unlocked(m.group(1), b, actor=actor, client_ip=self._client_ip())
+                    return self.send(200, r) if r else self.send(404, {"error": "not found"})
+                if p == "/api/onepassword/sync":
+                    return self._handle_onepassword_sync(b, actor)
             with _lock:
                 c = db()
                 try:
@@ -1720,7 +2359,54 @@ class H(BaseHTTPRequestHandler):
         except ValueError as e:
             self.send(400, {"error": str(e)})
         except Exception as e:
-            self.send(500, {"error": str(e)})
+            sys.stderr.write("%s %s %s error: %s\n%s\n" % (now(), method, p, e, traceback.format_exc()))
+            self.send(500, {"error": "internal server error"})
+
+    def _handle_onepassword_sync(self, b, actor):
+        """Sync non-secret Identity fields from 1Password (`op` locally or pushed by a Tailscale desktop client)."""
+        b = dict(b or {})
+        vault = str(b.get("vault") or CFG.identity_vault)
+        if isinstance(b.get("fields"), list) and b["fields"]:
+            # Pushed by builder/onepassword_sync.py running on a desktop client with biometric 1Password.
+            clean_fields = []
+            for f in b["fields"]:
+                if not isinstance(f, dict):
+                    continue
+                lab = str(f.get("label") or "").strip()
+                val = str(f.get("value") or "").strip()
+                if not lab or not val or OP.SECRET_LABEL_RE.search(lab):
+                    continue
+                clean_fields.append({"label": lab, "value": val, "section": str(f.get("section") or "").strip()})
+            identities = b.get("identities") if isinstance(b.get("identities"), list) else []
+            synced = {"vault": vault, "item_title": b.get("item_title") or "", "identities": identities, "fields": clean_fields}
+        else:
+            synced, err = OP.read_identity_fields(vault, item_ref=b.get("item"))
+            if err:
+                return self.send(400, {"ok": False, "error": err, "client_sync_command": OP.client_sync_command(self._server_base_url(), vault)})
+
+        with _lock:
+            c = db()
+            try:
+                cur = _setting(c, "identity", (CFG.profile or {}).get("identity") or {})
+                if not isinstance(cur, dict):
+                    cur = {}
+                updated = dict(cur)
+                updated["status"] = "Synced from 1Password vault '%s' on %s (%d fields)" % (vault, today_et().isoformat(), len(synced["fields"]))
+                if synced.get("identities"):
+                    updated["identities"] = synced["identities"]
+                updated["fields"] = synced["fields"]
+                updated.setdefault("steps", cur.get("steps") or [])
+                _set_setting(c, "identity", updated)
+                c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)",
+                          ("", now(), "1password sync", "", "%s (%d fields)" % (vault, len(synced["fields"])), actor))
+                c.commit()
+                warn = _maybe_refresh_user_md(c)
+            finally:
+                c.close()
+        out = {"ok": True, "vault": vault, "fields_count": len(synced["fields"]), "identity": updated}
+        if warn:
+            out["user_md_warning"] = warn
+        return self.send(200, out)
 
     def route_mutate(self, c, method, p, b, actor):
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)$", p)
@@ -1728,11 +2414,15 @@ class H(BaseHTTPRequestHandler):
             j = patch_job(c, m.group(1), b, actor)
             return self.send(200, j) if j else self.send(404, {"error": "not found"})
         if p == "/api/jobs" and method == "POST":
-            refs = [r[0] for r in c.execute("SELECT ref FROM jobs WHERE ref LIKE 'J-%'")]
-            nxt = max([int(r[2:]) for r in refs if r[2:].isdigit()] + [0]) + 1
-            b["ref"] = b.get("ref") or "J-%03d" % nxt
-            if not valid_ref(b["ref"]):
-                raise ValueError("bad ref: use letters, digits and '-' only (max 64)")
+            if b.get("ref"):
+                if not valid_ref(b["ref"]):
+                    raise ValueError("bad ref: use letters, digits and '-' only (max 64)")
+                if c.execute("SELECT 1 FROM jobs WHERE ref=?", (b["ref"],)).fetchone():
+                    return self.send(409, {"error": "job %s already exists; use PATCH to update" % b["ref"]})
+            else:
+                refs = [r[0] for r in c.execute("SELECT ref FROM jobs WHERE ref LIKE 'J-%'")]
+                nxt = max([int(r[2:]) for r in refs if r.startswith("J-") and r[2:].isdigit()] + [0]) + 1
+                b["ref"] = "J-%03d" % nxt
             b.setdefault("status", "To apply")
             b.setdefault("source", "Added by hand")
             res = seed_import(c, {"jobs": [b]}, actor=actor)
@@ -1746,11 +2436,15 @@ class H(BaseHTTPRequestHandler):
             mm = re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$", durl, re.S)
             if not mm:
                 return self.send(400, {"error": "expected data_url of an image"})
+            try:
+                raw_img = base64.b64decode(mm.group(2), validate=True)
+            except Exception:
+                return self.send(400, {"error": "invalid base64 image data"})
             ext = "jpg" if mm.group(1) in ("jpeg", "jpg") else mm.group(1)
             sid = uuid.uuid4().hex[:12]
-            fn = "%s-%s-%s.%s" % (ref, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"), sid, ext)
+            fn = "%s-%s-%s.%s" % (ref, CFG.now().strftime("%Y%m%d-%H%M%S"), sid, ext)
             with open(os.path.join(SHOTS, fn), "wb") as f:
-                f.write(base64.b64decode(mm.group(2)))
+                f.write(raw_img)
             c.execute("INSERT INTO shots(id,ref,filename,caption,ts) VALUES(?,?,?,?,?)", (sid, ref, fn, b.get("caption", ""), now()))
             c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", (ref, now(), "screenshot", "", fn, actor))
             c.commit()
@@ -1785,20 +2479,38 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": not hits, "hits": hits})
         if p == "/api/profile/facts" and method == "POST":
             fact = dict(b)
-            fact.setdefault("confirmed", today_et().isoformat())
+            if not fact.get("confirmed"):
+                fact["confirmed"] = today_et().isoformat()
             _set_setting(c, PR.FACTS_KEY, PR.upsert_fact(_setting(c, PR.FACTS_KEY, []), fact))
             c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "profile fact", "", str(fact.get("q") or fact.get("question") or "")[:2000], actor))
             c.commit()
-            _maybe_refresh_user_md(c)
-            return self.send(201, {"facts": profile_facts(c)})
+            warn = _maybe_refresh_user_md(c)
+            resp = {"facts": profile_facts(c)}
+            if warn:
+                resp["user_md_warning"] = warn
+            return self.send(201, resp)
         if p == "/api/profile/rules" and method == "POST":
             rule = dict(b)
-            rule.setdefault("added", today_et().isoformat())
+            if not rule.get("added"):
+                rule["added"] = today_et().isoformat()
             _set_setting(c, PR.RULES_KEY, PR.add_rule(_setting(c, PR.RULES_KEY, []), rule))
             c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "profile rule", "", str(rule.get("rule") or "")[:2000], actor))
             c.commit()
+            warn = _maybe_refresh_user_md(c)
+            resp = {"rules": profile_rules(c)}
+            if warn:
+                resp["user_md_warning"] = warn
+            return self.send(201, resp)
+        if p == "/api/identity/reload" and method == "POST":
+            CFG.reload()
+            ident = (CFG.profile or {}).get("identity")
+            if not isinstance(ident, dict) or not ident:
+                return self.send(400, {"error": "profile.json has no identity block to reload"})
+            _set_setting(c, "identity", ident)
+            c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "identity reload", "", "from profile.json", actor))
+            c.commit()
             _maybe_refresh_user_md(c)
-            return self.send(201, {"rules": profile_rules(c)})
+            return self.send(200, {"ok": True, "identity": ident})
         if p == "/api/user.md/export" and method == "POST":
             return self.send(200, user_md_export(c))
         if p == "/api/user.md/sync" and method == "POST":
@@ -1811,29 +2523,26 @@ class H(BaseHTTPRequestHandler):
             UMD.write_atomic(mp, md_text.rstrip() + "\n")
             c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "master.md", "", "%d bytes" % len(md_text), actor))
             c.commit()
-            return self.send(200, resumes_overview())
-        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume/tailor$", p)
-        if m and method == "POST":
-            r = tailor_job_resume(c, m.group(1), b, actor=actor)
-            return self.send(200, r) if r else self.send(404, {"error": "not found"})
+            return self.send(200, resumes_overview(client_ip=self._client_ip()))
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/resume/reveal$", p)
         if m and method == "POST":
-            r = reveal_job_resume(c, m.group(1), b)
+            r = reveal_job_resume(c, m.group(1), b, client_ip=self._client_ip())
             if r is None or r.get("missing"):
                 return self.send(404, r or {"error": "not found"})
             return self.send(200, r)
-        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/crawl$", p)
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/fill-report$", p)
         if m and method == "POST":
-            r = crawl_job_ats(c, m.group(1), b, actor=actor)
-            return self.send(200, r) if r else self.send(404, {"error": "not found"})
-        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/prepare$", p)
-        if m and method == "POST":
-            r = prepare_job_full(c, m.group(1), b, actor=actor)
+            r = record_fill_report(c, m.group(1), b, actor=actor)
             return self.send(200, r) if r else self.send(404, {"error": "not found"})
         if p == "/api/settings" and method in ("POST", "PATCH"):
+            touched_user_md = False
             for k, v in b.items():
                 c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))
+                if k in ("identity", PR.FACTS_KEY, PR.RULES_KEY):
+                    touched_user_md = True
             c.commit()
+            if touched_user_md:
+                _maybe_refresh_user_md(c)
             return self.send(200, {"ok": True})
         if p == "/api/alerts/ingest" and method == "POST":
             return self.send(200, alerts_ingest(c, b, actor if actor != "web" else "job-alerts"))
@@ -1872,7 +2581,7 @@ class H(BaseHTTPRequestHandler):
             # Reopen a closed fit-reason role into Stretch when asked.
             dcur = json.loads(row["data"])
             if body["stretch"] and is_starred(dcur) and actor != "web":
-                # Starred roles stay where Fred put them. Only a click in the web app moves one to Stretch.
+                # Starred roles stay where the candidate put them. Only a click in the web app moves one to Stretch.
                 raise ValueError("%s is starred: only the web app can move it to Stretch" % ref)
             if body["stretch"] and dcur.get("status") == "Closed":
                 body["status"] = "To apply"
@@ -1896,26 +2605,26 @@ class H(BaseHTTPRequestHandler):
             CP.upsert_skip(c, b.get("company"), until=b.get("until"), source=b.get("source") or "manual",
                            note=b.get("note"), now_iso=now())
             c.commit()
-            return self.send(200, CP.company_policy(c, all_jobs(c)))
+            return self.send(200, CP.company_policy(c, all_jobs(c), today=today_et()))
         if p == "/api/company-skips/resume" and method == "POST":
             CP.resume_skip(c, b.get("company"))
             c.commit()
-            return self.send(200, CP.company_policy(c, all_jobs(c)))
+            return self.send(200, CP.company_policy(c, all_jobs(c), today=today_et()))
         if p == "/api/company-apply-limits" and method in ("POST", "PATCH"):
             if isinstance(b.get("limits"), list) and "company" not in b:
                 CP.replace_limits(c, b.get("limits"))
             else:
                 CP.upsert_limit(c, b)
             c.commit()
-            return self.send(200, CP.company_policy(c, all_jobs(c)))
+            return self.send(200, CP.company_policy(c, all_jobs(c), today=today_et()))
         if p == "/api/company-apply-limits/remove" and method == "POST":
             CP.remove_limit(c, b.get("company"))
             c.commit()
-            return self.send(200, CP.company_policy(c, all_jobs(c)))
+            return self.send(200, CP.company_policy(c, all_jobs(c), today=today_et()))
         if p == "/api/company-extra-applications" and method == "POST":
             CP.upsert_extra(c, b)
             c.commit()
-            return self.send(200, CP.company_policy(c, all_jobs(c)))
+            return self.send(200, CP.company_policy(c, all_jobs(c), today=today_et()))
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/contacts/refresh$", p)
         if m and method == "POST":
             ref = m.group(1)
@@ -1942,11 +2651,25 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "ref": ref, "contacts": stored})
         return self.send(404, {"error": "no route"})
 
+class _BoundThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_cls, bind_device=""):
+        self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+        self._bind_device = bind_device
+        super().__init__(server_address, handler_cls)
+
+    def server_bind(self):
+        if self._bind_device and hasattr(socket, "SO_BINDTODEVICE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self._bind_device.encode("utf-8") + b"\0")
+        super().server_bind()
+
+
 def serve(addr):
+    dev = CFG.bind_device if addr not in ("127.0.0.1", "::1", "localhost") else ""
     while True:
         try:
-            httpd = ThreadingHTTPServer((addr, PORT), H)
-            sys.stderr.write("%s listening on http://%s:%d\n" % (now(), addr, PORT))
+            httpd = _BoundThreadingHTTPServer((addr, PORT), H, bind_device=dev)
+            via = (" on %s" % dev) if dev else ""
+            sys.stderr.write("%s listening on http://%s:%d%s\n" % (now(), addr, PORT, via))
             httpd.serve_forever()
         except OSError as e:
             sys.stderr.write("%s bind %s:%d failed (%s), retrying in 30s\n" % (now(), addr, PORT, e))

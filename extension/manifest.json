@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "NixNet Job Command Autofill",
+  "version": "0.7.0",
+  "description": "Tailscale-ready local-first job application autofiller: auto-attaches tailored CV & Cover Letter PDFs, fills ATS forms, works with 1Password, fails loudly, and stops at Review.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "NixNet Job Command Autofill"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["jcc-bridge.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["config.json"],
+      "matches": ["<all_urls>"]
+    }
+  ]
+}

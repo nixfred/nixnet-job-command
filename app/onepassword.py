@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Cross-machine 1Password CLI (`op`) helper for NixNet Job Command.
+
+Works on any macOS or Linux host where `op` is installed:
+  - Headless server mode: OP_SERVICE_ACCOUNT_TOKEN or OP_CONNECT_HOST + OP_CONNECT_TOKEN.
+  - Desktop client mode:  1Password desktop app biometric / CLI integration (run locally via
+    builder/onepassword_sync.py so biometric prompts stay on the client machine).
+
+Security boundary:
+  - NEVER returns, logs, or stores passwords, secret tokens, TOTP codes, or concealed fields.
+  - Only syncs non-secret Identity contact fields (name, email, phone, address, links) and
+    returns Login item metadata (title, vault, item id, portal URLs) so the candidate can
+    sign in with 1Password on their own machine.
+
+Stdlib only (Python 3.9+).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from urllib.parse import urlparse
+
+
+SECRET_FIELD_TYPES = frozenset(("CONCEALED", "OTP", "SSHKEY", "CREDIT_CARD_NUMBER", "CREDIT_CARD_TYPE"))
+SECRET_LABEL_RE = re.compile(r"password|passphrase|secret|token|pin|ssn|social\s+security|api[_\s-]?key|totp|2fa|recovery", re.I)
+
+# Map 1Password Identity built-in field ids & labels to JCC settings.identity labels.
+OP_FIELD_LABEL_MAP = {
+    "firstname": "First name",
+    "initial": "Middle name / initial",
+    "lastname": "Last name",
+    "email": "Email",
+    "defphone": "Phone",
+    "cellphone": "Phone",
+    "homephone": "Phone",
+    "jobtitle": "Job title",
+    "website": "Website",
+    "street": "Address",
+    "city": "City",
+    "state": "State",
+    "zip": "ZIP",
+    "country": "Country",
+}
+
+
+def find_op_binary():
+    """Return path to `op` CLI binary, or None."""
+    env_bin = os.environ.get("NJC_OP_BIN")
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    for cand in (shutil.which("op"), "/usr/bin/op", "/opt/homebrew/bin/op", "/usr/local/bin/op"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def auth_mode():
+    """Detect how 1Password CLI is configured in this process environment."""
+    if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
+        return "service_account"
+    if os.environ.get("OP_CONNECT_HOST") and os.environ.get("OP_CONNECT_TOKEN"):
+        return "connect"
+    return "desktop_or_unconfigured"
+
+
+def _run_op(args, timeout=12):
+    op_bin = find_op_binary()
+    if not op_bin:
+        return None, "1Password CLI (`op`) is not installed on this host."
+    env = dict(os.environ)
+    env.setdefault("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
+    try:
+        p = subprocess.run(
+            [op_bin, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "1Password CLI timed out waiting for authentication."
+    except Exception as e:
+        return None, str(e)
+    if p.returncode != 0:
+        err = (p.stderr or p.stdout or "").strip().splitlines()
+        msg = err[0][:240] if err else ("op exited %d" % p.returncode)
+        return None, msg
+    return p.stdout, None
+
+
+def status(vault_name="Identity", probe_vault=False):
+    """Non-blocking status of 1Password CLI on this host (never triggers GUI biometric prompts unless probe_vault=True)."""
+    op_bin = find_op_binary()
+    mode = auth_mode()
+    version = None
+    if op_bin:
+        out, _ = _run_op(["--version"], timeout=5)
+        if out:
+            version = out.strip()
+    out = {
+        "installed": bool(op_bin),
+        "binary": op_bin,
+        "version": version,
+        "mode": mode,
+        "vault": vault_name,
+        "headless_ready": bool(op_bin and mode in ("service_account", "connect")),
+        "items": [],
+        "error": None,
+    }
+    if probe_vault and op_bin:
+        if mode == "desktop_or_unconfigured" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.uname().sysname == "Darwin"):
+            out["error"] = "Headless host has `op` installed; set OP_SERVICE_ACCOUNT_TOKEN (or run builder/onepassword_sync.py on any desktop client)."
+            return out
+        items, err = list_vault_identities(vault_name)
+        if err:
+            out["error"] = err
+        else:
+            out["items"] = items
+    return out
+
+
+def list_vault_identities(vault_name):
+    """List Identity items in `vault_name` (metadata only, zero secrets)."""
+    raw, err = _run_op(["item", "list", "--vault", vault_name, "--categories", "Identity", "--format", "json"], timeout=15)
+    if err:
+        return [], err
+    try:
+        rows = json.loads(raw or "[]")
+    except Exception as e:
+        return [], "Invalid JSON from op item list: %s" % e
+    items = []
+    for r in rows:
+        if isinstance(r, dict):
+            items.append({
+                "id": r.get("id"),
+                "title": r.get("title"),
+                "category": r.get("category"),
+                "updated_at": r.get("updated_at"),
+                "vault": (r.get("vault") or {}).get("name") or vault_name,
+            })
+    return items, None
+
+
+def read_identity_fields(vault_name, item_ref=None):
+    """Read non-secret contact/job-application fields from a 1Password Identity item."""
+    items, err = list_vault_identities(vault_name)
+    if err:
+        return None, err
+    if not items:
+        return None, "No Identity items found in 1Password vault %r." % vault_name
+
+    target = None
+    if item_ref:
+        want = str(item_ref).strip().lower()
+        for it in items:
+            if (it.get("id") or "").lower() == want or (it.get("title") or "").lower() == want:
+                target = it
+                break
+    if not target:
+        target = items[0]
+
+    raw, err = _run_op(["item", "get", target["id"], "--vault", vault_name, "--format", "json"], timeout=15)
+    if err:
+        return None, err
+    try:
+        obj = json.loads(raw or "{}")
+    except Exception as e:
+        return None, "Invalid JSON from op item get: %s" % e
+
+    fields = []
+    seen = set()
+    for f in obj.get("fields") or []:
+        if not isinstance(f, dict):
+            continue
+        ftype = str(f.get("type") or "").upper()
+        if ftype in SECRET_FIELD_TYPES or f.get("purpose") == "NOTES":
+            continue
+        fid = str(f.get("id") or "").strip().lower()
+        raw_label = str(f.get("label") or fid).strip()
+        val = str(f.get("value") or "").strip()
+        if not raw_label or not val:
+            continue
+        if SECRET_LABEL_RE.search(raw_label):
+            continue
+        label = OP_FIELD_LABEL_MAP.get(fid, raw_label)
+        section = ""
+        if isinstance(f.get("section"), dict):
+            section = str(f["section"].get("label") or "").strip()
+        if label.lower() in seen:
+            continue
+        seen.add(label.lower())
+        fields.append({"label": label, "value": val, "section": section})
+
+    identities = [
+        {"name": it["title"], "use": "Synced from 1Password vault %s" % vault_name}
+        for it in items if it.get("title")
+    ]
+    return {
+        "vault": vault_name,
+        "item_id": target["id"],
+        "item_title": target["title"],
+        "identities": identities,
+        "fields": fields,
+    }, None
+
+
+def find_portal_logins(url, company="", vault_name=None):
+    """Find matching Login item TITLES (never passwords!) in 1Password for a job portal URL/company."""
+    if not find_op_binary():
+        return {"available": False, "matches": [], "reason": "op not installed"}
+    if auth_mode() == "desktop_or_unconfigured":
+        return {"available": False, "matches": [], "reason": "desktop_client_only"}
+    args = ["item", "list", "--categories", "Login", "--format", "json"]
+    if vault_name:
+        args += ["--vault", vault_name]
+    raw, err = _run_op(args, timeout=12)
+    if err:
+        return {"available": False, "matches": [], "reason": err}
+    try:
+        rows = json.loads(raw or "[]")
+    except Exception:
+        return {"available": False, "matches": [], "reason": "parse_error"}
+
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    host_parts = [p for p in host.split(".") if p and p not in ("www", "jobs", "careers", "apply", "com", "io", "net", "org", "co", "myworkdayjobs")]
+    co_low = re.sub(r"[^a-z0-9]+", " ", str(company or "").split(" (")[0].lower()).strip()
+
+    matches = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("title") or "")
+        t_low = title.lower()
+        urls = [str(u.get("href") or "").lower() for u in (r.get("urls") or []) if isinstance(u, dict)]
+        hit = False
+        if host and any(host in u for u in urls):
+            hit = True
+        elif co_low and len(co_low) >= 3 and (co_low in t_low or any(co_low.replace(" ", "") in u for u in urls)):
+            hit = True
+        elif host_parts and any(hp in t_low for hp in host_parts if len(hp) >= 4):
+            hit = True
+        if hit:
+            matches.append({
+                "id": r.get("id"),
+                "title": title,
+                "vault": (r.get("vault") or {}).get("name") or "",
+                "urls": [u.get("href") for u in (r.get("urls") or []) if isinstance(u, dict) and u.get("href")][:3],
+            })
+    return {"available": True, "matches": matches[:5]}
+
+
+def client_sync_command(server_url, vault_name="Job Hunter"):
+    """Copy-paste command any Tailscale desktop client with `op` can run to sync 1Password -> JCC."""
+    return "python3 builder/onepassword_sync.py --url %s --vault %r" % (server_url.rstrip("/"), vault_name)

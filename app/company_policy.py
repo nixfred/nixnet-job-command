@@ -208,12 +208,23 @@ def company_policy(c, jobs, today=None):
         if j.get("status") == "To apply":
             s["to_apply"] += 1
 
-    # Only emit companies that have a limit, a skip, extras, or To apply jobs? We need
-    # states for limited and skipped companies; To apply counts are useful on those.
+    jobs_by_co = {}
+    for j in jobs or []:
+        k = co_key(j.get("company"))
+        if k:
+            jobs_by_co.setdefault(k, []).append(j)
+    extras_by_co = {}
+    for e in extras or []:
+        k = co_key(e.get("company"))
+        if k:
+            extras_by_co.setdefault(k, []).append(e)
+
     # Build usage for limited companies, pause for skip + cap.
     keep = {}
     for k, s in by.items():
-        apps = application_dates(jobs, extras, s["company"])
+        if not (s["max_apps"] or s.get("skip") or extras_by_co.get(k)):
+            continue
+        apps = application_dates(jobs_by_co.get(k), extras_by_co.get(k), s["company"])
         s["applications"] = apps
         s["used"] = len(apps)
         if s["max_apps"]:

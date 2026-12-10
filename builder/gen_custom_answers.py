@@ -28,12 +28,16 @@ def main():
     import config
     config.CFG.reload()
     import custom_answers as CA
-    payload = json.load(open(args.jobs))
+    import profile_rules as PR
+    rules = PR.rules_from(config.CFG.profile, [])
+    with open(args.jobs, encoding="utf-8") as fh:
+        payload = json.load(fh)
     jobs = payload["jobs"] if isinstance(payload, dict) and "jobs" in payload else payload
-    out = {j["ref"]: CA.generate(j) for j in jobs if j.get("ref")}
+    out = {j["ref"]: PR.flag_answers(CA.generate(j), rules) for j in jobs if j.get("ref")}
     text = json.dumps(out, indent=2) + "\n"
     if args.out:
-        open(args.out, "w").write(text)
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(text)
         print("wrote", args.out, "jobs", len(out))
     else:
         sys.stdout.write(text)

@@ -1,27 +1,60 @@
 #!/usr/bin/env python3
-"""Official public ATS job-board API fetcher for NixNet Job Command.
+"""Official public ATS job-board API fetcher & pre-connect form probe for NixNet Job Command.
 
 Reads live posting status, full job descriptions, and exact application form
-question schemas from documented public JSON endpoints for:
-  - Greenhouse (boards-api.greenhouse.io/v1/boards/<slug>/jobs/<id>?questions=true)
-  - Ashby      (api.ashbyhq.com/posting-api/job-board/<slug>?includeCompensation=true)
-  - Lever      (api.lever.co/v0/postings/<slug>/<id>)
+question schemas from public endpoints for:
+  - Greenhouse      (boards-api.greenhouse.io & EU boards-api.eu.greenhouse.io)
+  - Ashby           (api.ashbyhq.com posting API + jobs.ashbyhq.com ApiJobPosting GraphQL form schema)
+  - Lever           (api.lever.co & api.eu.lever.co + /apply HTML form inspection)
+  - Workable        (apply.workable.com/api/v3/accounts/<slug>/jobs/<shortcode> + /form)
+  - SmartRecruiters (api.smartrecruiters.com/v1/companies/<slug>/postings/<id>)
 
-Only connects to those exact official ATS API hosts (no arbitrary URL fetch,
-no scraping bypasses, no bot-check workarounds). Stdlib only (Python 3.9+).
+Also provides `probe_application_form(url, company=None)` to safely pre-connect to ANY
+public http(s) posting URL (blocking SSRF to private/loopback/tailnet IPs), follow
+aggregator redirects (LinkedIn/Built In/Lensa/company sites -> underlying ATS), detect
+embedded ATS iframes, inspect static HTML form controls, detect login walls or bot gates,
+and classify whether a role is auto-fillable or requires hand-filling.
+
+Never solves or bypasses CAPTCHAs or login walls. Stdlib only (Python 3.9+).
 """
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
+import ipaddress
 import json
 import re
+import socket
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
-USER_AGENT = "NixNetJobCommand/0.6 (+https://github.com/nixfred/nixnet-job-command)"
+USER_AGENT = "NixNetJobCommand/0.7 (+https://github.com/nixfred/nixnet-job-command)"
 SAFE_SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,96}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-]{0,96}$")
+MAX_BODY_BYTES = 10 * 1024 * 1024
+
+ALLOWED_ATS_API_HOSTS = frozenset((
+    "boards-api.greenhouse.io",
+    "boards-api.eu.greenhouse.io",
+    "api.ashbyhq.com",
+    "jobs.ashbyhq.com",
+    "api.lever.co",
+    "api.eu.lever.co",
+    "jobs.lever.co",
+    "jobs.eu.lever.co",
+    "apply.workable.com",
+    "api.smartrecruiters.com",
+))
+
+# ATS platforms where direct in-browser autofill + DataTransfer PDF attachment works reliably.
+AUTOFILL_FRIENDLY_ATS = frozenset((
+    "Greenhouse", "Ashby", "Lever", "Workable", "SmartRecruiters", "BambooHR", "JazzHR", "Rippling", "Breezy",
+))
+# ATS platforms that commonly require an employer portal login, multi-step wizard, or manual steps.
+LOGIN_HEAVY_ATS = frozenset((
+    "Workday", "Microsoft Careers", "Google Careers", "iCIMS", "Oracle ORC", "Taleo", "SuccessFactors",
+))
 
 
 def strip_html(raw):
@@ -29,7 +62,6 @@ def strip_html(raw):
     if not raw:
         return ""
     s = html.unescape(str(raw))
-    # Greenhouse sometimes double-encodes HTML entities inside JSON.
     if "&lt;" in s and "&gt;" in s:
         s = html.unescape(s)
     s = re.sub(r"(?i)<br\s*/?>", "\n", s)
@@ -48,6 +80,124 @@ def strip_html(raw):
     return "\n".join(out).strip()
 
 
+def _is_public_ip(ip_str):
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    # Reject loopback, RFC1918, link-local, Carrier-Grade NAT (100.64.0.0/10 = Tailscale!), multicast, reserved.
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip in ipaddress.IPv6Network("fd7a:115c:a1e0::/48"):
+        return False
+    return True
+
+
+def _validate_public_url(url, allowed_hosts=None):
+    """Verify URL is public http(s) and does not resolve to loopback, RFC1918, metadata, or tailnet IPs."""
+    u = urlparse(str(url or "").strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False, "Only public http(s) URLs are allowed"
+    host = u.hostname.lower()
+    if allowed_hosts is not None and host not in allowed_hosts:
+        return False, "Host %r is outside the allowed ATS API domains" % host
+    if host in ("localhost",) or host.endswith((".local", ".internal", ".ts.net")):
+        return False, "Local or tailnet host %r is not allowed" % host
+    try:
+        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as e:
+        return False, "DNS lookup failed for %s: %s" % (host, e)
+    if not infos:
+        return False, "DNS returned no addresses for %s" % host
+    for info in infos:
+        addr = info[4][0]
+        if not _is_public_ip(addr):
+            return False, "Blocked non-public address %s for %s" % (addr, host)
+    return True, None
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed_hosts=None):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+        self.hops = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if len(self.hops) >= 8:
+            raise urllib.error.URLError("Too many redirects")
+        full = urljoin(req.full_url, newurl)
+        ok, err = _validate_public_url(full, allowed_hosts=self.allowed_hosts)
+        if not ok:
+            raise urllib.error.URLError("Redirect blocked: " + str(err))
+        self.hops.append(full)
+        return super().redirect_request(req, fp, code, msg, headers, full)
+
+
+def _http_request(url, method="GET", data=None, headers=None, timeout=15, allowed_hosts=None):
+    ok, err = _validate_public_url(url, allowed_hosts=allowed_hosts)
+    if not ok:
+        return 0, url, "", b"", err
+    hdrs = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+    redir = _SafeRedirectHandler(allowed_hosts=allowed_hosts)
+    opener = urllib.request.build_opener(redir)
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            body = r.read(MAX_BODY_BYTES + 1)
+            if len(body) > MAX_BODY_BYTES:
+                return r.status, r.geturl(), r.headers.get("Content-Type") or "", body[:MAX_BODY_BYTES], "Response exceeded 10MB cap"
+            return r.status, r.geturl(), r.headers.get("Content-Type") or "", body, None
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = e.read(65536)
+        except Exception:
+            err_body = b""
+        return e.code, getattr(e, "url", url), (e.headers.get("Content-Type") if e.headers else "") or "", err_body, "HTTP %d" % e.code
+    except Exception as e:
+        return 0, url, "", b"", str(e)
+
+
+def _get_json(api_url, timeout=15, allowed_hosts=ALLOWED_ATS_API_HOSTS):
+    code, _, _, body, err = _http_request(
+        api_url,
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+        allowed_hosts=allowed_hosts,
+    )
+    if code == 200:
+        try:
+            return code, json.loads(body.decode("utf-8", "replace") or "{}")
+        except Exception as e:
+            return 0, {"error": "Invalid JSON: %s" % e}
+    if code:
+        return code, None
+    return 0, {"error": err or "Request failed"}
+
+
+def _post_json(api_url, payload, timeout=15, allowed_hosts=ALLOWED_ATS_API_HOSTS):
+    raw = json.dumps(payload).encode("utf-8")
+    code, _, _, body, err = _http_request(
+        api_url,
+        method="POST",
+        data=raw,
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        timeout=timeout,
+        allowed_hosts=allowed_hosts,
+    )
+    if code == 200:
+        try:
+            return code, json.loads(body.decode("utf-8", "replace") or "{}")
+        except Exception as e:
+            return 0, {"error": "Invalid JSON: %s" % e}
+    if code:
+        return code, None
+    return 0, {"error": err or "Request failed"}
+
+
 def _slug_candidates(host, company=None):
     """Guess Greenhouse board token candidates from a custom careers domain or company name."""
     cands = []
@@ -64,28 +214,96 @@ def _slug_candidates(host, company=None):
     return [c for c in cands if SAFE_SLUG.match(c)]
 
 
+def detect_ats_name(url, html_text=""):
+    """Classify the ATS platform from URL hostname/path or HTML signatures."""
+    u = urlparse(str(url or "").strip())
+    host = (u.hostname or "").lower()
+    path = (u.path or "").lower()
+    qs = parse_qs(u.query)
+    if host in ("boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io") or qs.get("gh_jid"):
+        return "Greenhouse"
+    if host == "jobs.ashbyhq.com" or "ashbyhq.com" in host:
+        return "Ashby"
+    if host in ("jobs.lever.co", "jobs.eu.lever.co") or host.endswith(".lever.co"):
+        return "Lever"
+    if "myworkdayjobs.com" in host or "myworkdaysite.com" in host or "workday.com" in host:
+        return "Workday"
+    if "smartrecruiters.com" in host:
+        return "SmartRecruiters"
+    if "workable.com" in host:
+        return "Workable"
+    if "icims.com" in host:
+        return "iCIMS"
+    if "bamboohr.com" in host:
+        return "BambooHR"
+    if "rippling.com" in host:
+        return "Rippling"
+    if "applytojob.com" in host or "jazzhr.com" in host:
+        return "JazzHR"
+    if "breezy.hr" in host:
+        return "Breezy"
+    if "dover.com" in host:
+        return "Dover"
+    if "linkedin.com" in host:
+        return "LinkedIn"
+    if "lensa.com" in host:
+        return "Lensa"
+    if "builtin.com" in host or host.startswith("builtin"):
+        return "Built In"
+    if "dice.com" in host:
+        return "Dice"
+    if "careers.microsoft.com" in host or "jobs.careers.microsoft.com" in host:
+        return "Microsoft Careers"
+    if "google.com" in host and ("careers" in host or "/careers" in path):
+        return "Google Careers"
+    if "oraclecloud.com" in host:
+        return "Oracle ORC"
+    if "taleo.net" in host:
+        return "Taleo"
+    if "successfactors" in host:
+        return "SuccessFactors"
+    if html_text:
+        low = html_text[:60000].lower()
+        if "boards.greenhouse.io" in low or "job-boards.greenhouse.io" in low or "grnhse_iframe" in low:
+            return "Greenhouse"
+        if "jobs.ashbyhq.com" in low or "ashby-application-form" in low:
+            return "Ashby"
+        if "jobs.lever.co" in low:
+            return "Lever"
+        if "myworkdayjobs.com" in low or "data-automation-id=\"apply" in low:
+            return "Workday"
+        if "icims_content_iframe" in low:
+            return "iCIMS"
+        if "apply.workable.com" in low:
+            return "Workable"
+        if "smartrecruiters.com" in low:
+            return "SmartRecruiters"
+    return None
+
+
 def parse_ats_url(url, company=None):
-    """Identify supported ATS and extract (ats, board_slugs, job_id), or None."""
+    """Identify supported public-API ATS and extract metadata, or None."""
     u = urlparse(str(url or "").strip())
     host = (u.hostname or "").lower()
     path = u.path.strip("/")
     qs = parse_qs(u.query)
 
-    # Greenhouse hosted boards
+    # Greenhouse hosted boards (US and EU)
     if host in ("boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"):
+        extra = {"region": "eu"} if ".eu." in host else {}
         m = re.match(r"^([^/]+)/jobs/(\d+)", path)
         if m and SAFE_SLUG.match(m.group(1)):
-            return {"ats": "Greenhouse", "slugs": [m.group(1)], "job_id": m.group(2)}
+            return dict({"ats": "Greenhouse", "slugs": [m.group(1)], "job_id": m.group(2)}, **extra)
         if qs.get("for") and qs.get("token"):
             slug, jid = qs["for"][0], qs["token"][0]
             if SAFE_SLUG.match(slug) and jid.isdigit():
-                return {"ats": "Greenhouse", "slugs": [slug], "job_id": jid}
+                return dict({"ats": "Greenhouse", "slugs": [slug], "job_id": jid}, **extra)
 
     # Custom company career site embedding Greenhouse (?gh_jid=...)
     if qs.get("gh_jid") and qs["gh_jid"][0].isdigit():
         cands = _slug_candidates(host, company)
         if cands:
-            return {"ats": "Greenhouse", "slugs": cands, "job_id": qs["gh_jid"][0]}
+            return {"ats": "Greenhouse", "slugs": cands, "job_id": qs["gh_jid"][0], "guessed": True}
 
     # Ashby hosted boards: https://jobs.ashbyhq.com/<board>/<uuid>[/application]
     if host == "jobs.ashbyhq.com":
@@ -93,24 +311,28 @@ def parse_ats_url(url, company=None):
         if len(segs) >= 2 and SAFE_SLUG.match(segs[0]) and SAFE_ID.match(segs[1]):
             return {"ats": "Ashby", "slugs": [segs[0]], "job_id": segs[1]}
 
-    # Lever hosted boards: https://jobs.lever.co/<board>/<uuid>[/apply]
+    # Lever hosted boards (US and EU): https://jobs[.eu].lever.co/<board>/<uuid>[/apply]
     if host in ("jobs.lever.co", "jobs.eu.lever.co"):
         segs = [s for s in path.split("/") if s]
         if len(segs) >= 2 and SAFE_SLUG.match(segs[0]) and SAFE_ID.match(segs[1]):
-            return {"ats": "Lever", "slugs": [segs[0]], "job_id": segs[1]}
+            extra = {"region": "eu"} if ".eu." in host else {}
+            return dict({"ats": "Lever", "slugs": [segs[0]], "job_id": segs[1]}, **extra)
+
+    # Workable hosted boards: https://apply.workable.com/<slug>/j/<shortcode>/
+    if host == "apply.workable.com":
+        m = re.match(r"^([^/]+)/j/([A-Za-z0-9]+)", path)
+        if m and SAFE_SLUG.match(m.group(1)):
+            return {"ats": "Workable", "slugs": [m.group(1)], "job_id": m.group(2)}
+
+    # SmartRecruiters: https://jobs.smartrecruiters.com/<company>/<posting_id>[-slug]
+    if host in ("jobs.smartrecruiters.com", "careers.smartrecruiters.com"):
+        segs = [s for s in path.split("/") if s]
+        if len(segs) >= 2 and SAFE_SLUG.match(segs[0]):
+            jid = segs[1].split("-", 1)[0]
+            if SAFE_ID.match(jid):
+                return {"ats": "SmartRecruiters", "slugs": [segs[0]], "job_id": jid}
 
     return None
-
-
-def _get_json(api_url, timeout=15):
-    req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
-    except urllib.error.HTTPError as e:
-        return e.code, None
-    except Exception as e:
-        return 0, {"error": str(e)}
 
 
 def _normalize_gh_questions(raw_qs):
@@ -121,12 +343,11 @@ def _normalize_gh_questions(raw_qs):
             continue
         label = re.sub(r"\s+", " ", str(q.get("label") or "")).strip()
         required = bool(q.get("required"))
-        fields = q.get("fields") or []
+        fields = [f for f in (q.get("fields") or []) if isinstance(f, dict)]
         if not fields:
             if label:
                 out.append({"label": label, "name": "", "type": "text", "required": required, "options": []})
             continue
-        # Prefer file field over textarea companion on Resume/Cover Letter so upload is primary.
         primary = fields[0]
         for f in fields:
             if f.get("type") == "input_file":
@@ -143,98 +364,356 @@ def _normalize_gh_questions(raw_qs):
             "type": ftype,
             "required": required,
             "options": opts,
-            "all_fields": [{"name": f.get("name"), "type": f.get("type")} for f in fields if isinstance(f, dict)],
+            "all_fields": [{"name": f.get("name"), "type": f.get("type")} for f in fields],
         })
     return out
 
 
-def fetch_greenhouse(slugs, job_id, timeout=15):
+def fetch_greenhouse(slugs, job_id, timeout=15, region="us", guessed=False):
     saw_404 = False
+    had_network_error = False
     last_err = ""
+    api_hosts = ["boards-api.eu.greenhouse.io", "boards-api.greenhouse.io"] if region == "eu" else ["boards-api.greenhouse.io"]
     for slug in slugs:
-        api_url = "https://boards-api.greenhouse.io/v1/boards/%s/jobs/%s?questions=true" % (quote(slug, safe=""), quote(str(job_id), safe=""))
-        code, data = _get_json(api_url, timeout=timeout)
-        if code == 200 and isinstance(data, dict) and data.get("id"):
-            loc = data.get("location")
-            loc_name = loc.get("name") if isinstance(loc, dict) else (str(loc) if loc else "")
-            jd = strip_html(data.get("content") or "")
-            questions = _normalize_gh_questions(data.get("questions"))
-            return {
-                "supported": True,
-                "ats": "Greenhouse",
-                "board": slug,
-                "live": True,
-                "title": str(data.get("title") or "").strip(),
-                "location": str(loc_name or "").strip(),
-                "updated_at": str(data.get("updated_at") or "")[:10],
-                "apply_url": str(data.get("absolute_url") or "").strip(),
-                "jd": jd,
-                "questions": questions,
-                "api_url": api_url,
-            }
-        if code == 404:
-            saw_404 = True
-        elif isinstance(data, dict) and data.get("error"):
-            last_err = data["error"]
-    if saw_404:
+        for api_host in api_hosts:
+            api_url = "https://%s/v1/boards/%s/jobs/%s?questions=true" % (api_host, quote(slug, safe=""), quote(str(job_id), safe=""))
+            code, data = _get_json(api_url, timeout=timeout)
+            if code == 200 and isinstance(data, dict) and data.get("id"):
+                loc = data.get("location")
+                loc_name = loc.get("name") if isinstance(loc, dict) else (str(loc) if loc else "")
+                jd = strip_html(data.get("content") or "")
+                raw_qs = list(data.get("questions") or [])
+                raw_qs.extend(data.get("location_questions") or [])
+                questions = _normalize_gh_questions(raw_qs)
+                return {
+                    "supported": True,
+                    "ats": "Greenhouse",
+                    "board": slug,
+                    "live": True,
+                    "title": str(data.get("title") or "").strip(),
+                    "location": str(loc_name or "").strip(),
+                    "updated_at": str(data.get("updated_at") or "")[:10],
+                    "apply_url": str(data.get("absolute_url") or "").strip(),
+                    "jd": jd,
+                    "questions": questions,
+                    "api_url": api_url,
+                }
+            if code == 404:
+                saw_404 = True
+            else:
+                had_network_error = True
+                if isinstance(data, dict) and data.get("error"):
+                    last_err = data["error"]
+    # Never declare a guessed custom-domain Greenhouse board dead on 404: the real token may differ!
+    if saw_404 and not guessed and not had_network_error:
         return {
             "supported": True,
             "ats": "Greenhouse",
             "live": False,
             "closed_reason": "Posting returned 404 on Greenhouse public job board API",
         }
-    return {"supported": True, "ats": "Greenhouse", "live": None, "error": last_err or "Greenhouse API request failed"}
+    return {
+        "supported": True,
+        "ats": "Greenhouse",
+        "live": None,
+        "error": last_err or ("Could not confirm Greenhouse board token from embedded URL" if guessed else "Greenhouse API request failed"),
+    }
+
+
+def _normalize_ashby_form(app_form):
+    """Normalize Ashby's ApiJobPosting.applicationForm.sections into JCC questions[]."""
+    if not isinstance(app_form, dict):
+        return []
+    type_map = {
+        "String": "input_text",
+        "Email": "input_text",
+        "Phone": "input_text",
+        "Number": "input_text",
+        "Date": "input_text",
+        "Location": "input_text",
+        "LongText": "textarea",
+        "File": "input_file",
+        "Boolean": "boolean",
+        "ValueSelect": "multi_value_single_select",
+        "MultiValueSelect": "multi_value_multi_select",
+    }
+    out = []
+    for sec in app_form.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        sec_title = str(sec.get("title") or "").strip()
+        for entry in sec.get("fieldEntries") or []:
+            if not isinstance(entry, dict):
+                continue
+            f = entry.get("field")
+            if not isinstance(f, dict) or f.get("isDeactivated"):
+                continue
+            label = re.sub(r"\s+", " ", str(f.get("title") or f.get("humanReadablePath") or f.get("path") or "")).strip()
+            path = str(f.get("path") or f.get("id") or "").strip()
+            raw_type = str(f.get("type") or "String")
+            ftype = type_map.get(raw_type, "input_text")
+            opts = []
+            for sv in f.get("selectableValues") or []:
+                if isinstance(sv, dict) and sv.get("label") is not None:
+                    opts.append({"label": str(sv["label"]).strip(), "value": str(sv.get("value") if sv.get("value") is not None else sv["label"])})
+            if raw_type == "Boolean" and not opts:
+                opts = [{"label": "Yes", "value": "true"}, {"label": "No", "value": "false"}]
+            if label or path:
+                out.append({
+                    "label": label or path,
+                    "name": path,
+                    "type": ftype,
+                    "required": bool(entry.get("isRequired")),
+                    "options": opts,
+                    "section": sec_title,
+                    "ashby_type": raw_type,
+                })
+    return out
+
+
+def fetch_ashby_form_graphql(slug, job_id, timeout=15):
+    """Fetch live Ashby posting details + full applicationForm schema via Ashby's public non-user GraphQL."""
+    gql_url = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"
+    payload = {
+        "operationName": "ApiJobPosting",
+        "variables": {
+            "organizationHostedJobsPageName": slug,
+            "jobPostingId": str(job_id),
+        },
+        "query": (
+            "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) { "
+            "jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, jobPostingId: $jobPostingId) { "
+            "id title locationName workplaceType employmentType descriptionHtml "
+            "compensationTierSummary applicationForm { sections { title fieldEntries { isRequired field } } } "
+            "} }"
+        ),
+    }
+    code, data = _post_json(gql_url, payload, timeout=timeout)
+    if code != 200 or not isinstance(data, dict):
+        return None
+    jp = (data.get("data") or {}).get("jobPosting")
+    if not isinstance(jp, dict):
+        return None
+    return {
+        "title": str(jp.get("title") or "").strip(),
+        "location": str(jp.get("locationName") or "").strip(),
+        "remote": str(jp.get("workplaceType") or "").strip(),
+        "employment_type": str(jp.get("employmentType") or "").strip(),
+        "comp": str(jp.get("compensationTierSummary") or "").strip(),
+        "jd": str(jp.get("descriptionPlain") or "").strip() or strip_html(jp.get("descriptionHtml") or ""),
+        "questions": _normalize_ashby_form(jp.get("applicationForm")),
+    }
 
 
 def fetch_ashby(slug, job_id, timeout=15):
     api_url = "https://api.ashbyhq.com/posting-api/job-board/%s?includeCompensation=true" % quote(slug, safe="")
+    gql = fetch_ashby_form_graphql(slug, job_id, timeout=timeout)
     code, data = _get_json(api_url, timeout=timeout)
-    if code == 404:
-        return {"supported": True, "ats": "Ashby", "board": slug, "live": False, "closed_reason": "Job board returned 404 on Ashby public API"}
-    if code != 200 or not isinstance(data, dict):
+    match = None
+    if code == 200 and isinstance(data, dict):
+        for j in data.get("jobs") or []:
+            if isinstance(j, dict) and (str(j.get("id") or "") == str(job_id) or str(job_id) in str(j.get("jobUrl") or "")):
+                match = j
+                break
+    # Direct-link unlisted Ashby postings exist in GraphQL even if hidden from the public job-board list.
+    if not match and not gql:
+        if code == 404:
+            return {"supported": True, "ats": "Ashby", "board": slug, "live": False, "closed_reason": "Job board returned 404 on Ashby public API"}
+        if code == 200 and isinstance(data, dict):
+            jobs = data.get("jobs") or []
+            return {
+                "supported": True,
+                "ats": "Ashby",
+                "board": slug,
+                "live": False,
+                "closed_reason": "Posting is no longer listed on Ashby job board or GraphQL (%d active roles checked)" % len(jobs),
+            }
         err = data.get("error") if isinstance(data, dict) else ("HTTP %s" % code)
         return {"supported": True, "ats": "Ashby", "board": slug, "live": None, "error": str(err)}
-    jobs = data.get("jobs") or []
-    match = None
-    for j in jobs:
-        if isinstance(j, dict) and (str(j.get("id") or "") == str(job_id) or str(job_id) in str(j.get("jobUrl") or "")):
-            match = j
-            break
-    if not match:
-        return {
-            "supported": True,
-            "ats": "Ashby",
-            "board": slug,
-            "live": False,
-            "closed_reason": "Posting is no longer listed on Ashby job board (%d active roles checked)" % len(jobs),
-        }
+
     comp = ""
-    cobj = match.get("compensation")
-    if isinstance(cobj, dict):
+    if match and isinstance(match.get("compensation"), dict):
+        cobj = match["compensation"]
         comp = str(cobj.get("compensationTierSummary") or cobj.get("scrapeableCompensationSalarySummary") or "").strip()
-    remote = "Remote" if match.get("isRemote") else str(match.get("workplaceType") or "").strip()
-    jd = str(match.get("descriptionPlain") or "").strip() or strip_html(match.get("descriptionHtml") or "")
-    apply_url = str(match.get("applyUrl") or "").strip() or ("https://jobs.ashbyhq.com/%s/%s/application" % (slug, job_id))
+    if not comp and gql:
+        comp = gql.get("comp") or ""
+    remote = ("Remote" if (match and match.get("isRemote")) else str((match or {}).get("workplaceType") or (gql or {}).get("remote") or "")).strip()
+    jd = (
+        str((match or {}).get("descriptionPlain") or "").strip()
+        or strip_html((match or {}).get("descriptionHtml") or "")
+        or (gql or {}).get("jd")
+        or ""
+    )
+    apply_url = str((match or {}).get("applyUrl") or "").strip() or ("https://jobs.ashbyhq.com/%s/%s/application" % (slug, job_id))
     return {
         "supported": True,
         "ats": "Ashby",
         "board": slug,
         "live": True,
-        "title": str(match.get("title") or "").strip(),
-        "location": str(match.get("location") or "").strip(),
+        "title": str((match or {}).get("title") or (gql or {}).get("title") or "").strip(),
+        "location": str((match or {}).get("location") or (gql or {}).get("location") or "").strip(),
         "remote": remote,
-        "employment_type": str(match.get("employmentType") or "").strip(),
+        "employment_type": str((match or {}).get("employmentType") or (gql or {}).get("employment_type") or "").strip(),
         "comp": comp,
-        "posted": str(match.get("publishedAt") or "")[:10],
+        "posted": str((match or {}).get("publishedAt") or "")[:10],
         "apply_url": apply_url,
         "jd": jd,
-        "questions": [],
+        "questions": (gql or {}).get("questions") or [],
         "api_url": api_url,
     }
 
 
-def fetch_lever(slug, job_id, timeout=15):
-    api_url = "https://api.lever.co/v0/postings/%s/%s" % (quote(slug, safe=""), quote(str(job_id), safe=""))
+class _HtmlFormInspector(HTMLParser):
+    """Lightweight stdlib HTML form & iframe extractor for Lever /apply and universal pre-connect probes."""
+    def __init__(self):
+        super().__init__()
+        self.labels_by_for = {}
+        self.fields = []
+        self.iframes = []
+        self.forms_count = 0
+        self._cur_label_for = None
+        self._cur_label_buf = []
+        self._in_label = False
+        self._cur_select = None
+        self._cur_opt = None
+        self._cur_opt_buf = []
+        self._cur_heading_buf = []
+        self._in_heading = False
+        self._last_text = ""
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        ad = {k.lower(): (v or "") for k, v in attrs}
+        if t == "form":
+            self.forms_count += 1
+        elif t == "iframe":
+            src = ad.get("src") or ""
+            if src:
+                self.iframes.append({"src": src, "id": ad.get("id") or "", "title": ad.get("title") or ""})
+        elif t == "label":
+            self._in_label = True
+            self._cur_label_for = ad.get("for") or None
+            self._cur_label_buf = []
+        elif t in ("h3", "h4", "legend"):
+            self._in_heading = True
+            self._cur_heading_buf = []
+        elif t == "input":
+            itype = (ad.get("type") or "text").lower()
+            if itype in ("hidden", "submit", "button", "reset", "image"):
+                return
+            ftype = "input_file" if itype == "file" else ("boolean" if itype in ("checkbox", "radio") else "input_text")
+            name = ad.get("name") or ad.get("id") or ""
+            label = ad.get("aria-label") or ad.get("placeholder") or ""
+            if not label and self._in_label:
+                label = " ".join(self._cur_label_buf).strip()
+            self.fields.append({
+                "id": ad.get("id") or "",
+                "name": name,
+                "label": re.sub(r"\s+", " ", label).strip(),
+                "type": ftype,
+                "input_type": itype,
+                "required": ("required" in ad) or ad.get("aria-required") == "true",
+                "options": [],
+            })
+        elif t == "textarea":
+            name = ad.get("name") or ad.get("id") or ""
+            label = ad.get("aria-label") or ad.get("placeholder") or ""
+            self.fields.append({
+                "id": ad.get("id") or "",
+                "name": name,
+                "label": re.sub(r"\s+", " ", label).strip(),
+                "type": "textarea",
+                "required": ("required" in ad) or ad.get("aria-required") == "true",
+                "options": [],
+            })
+        elif t == "select":
+            name = ad.get("name") or ad.get("id") or ""
+            label = ad.get("aria-label") or ""
+            self._cur_select = {
+                "id": ad.get("id") or "",
+                "name": name,
+                "label": re.sub(r"\s+", " ", label).strip(),
+                "type": "multi_value_single_select",
+                "required": ("required" in ad) or ad.get("aria-required") == "true",
+                "options": [],
+            }
+            self.fields.append(self._cur_select)
+        elif t == "option" and self._cur_select is not None:
+            self._cur_opt = {"value": ad.get("value") or "", "label": ""}
+            self._cur_opt_buf = []
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "label" and self._in_label:
+            txt = re.sub(r"\s+", " ", " ".join(self._cur_label_buf)).strip()
+            if self._cur_label_for and txt:
+                self.labels_by_for[self._cur_label_for] = txt
+            elif txt and self.fields and not self.fields[-1].get("label"):
+                self.fields[-1]["label"] = txt
+            self._in_label = False
+            self._cur_label_for = None
+            self._cur_label_buf = []
+        elif t in ("h3", "h4", "legend") and self._in_heading:
+            self._last_text = re.sub(r"\s+", " ", " ".join(self._cur_heading_buf)).strip()
+            self._in_heading = False
+            self._cur_heading_buf = []
+        elif t == "option" and self._cur_opt is not None and self._cur_select is not None:
+            lab = re.sub(r"\s+", " ", " ".join(self._cur_opt_buf)).strip()
+            if lab and lab.lower() not in ("select...", "select", "-- select --", "choose..."):
+                self._cur_opt["label"] = lab
+                if not self._cur_opt["value"]:
+                    self._cur_opt["value"] = lab
+                self._cur_select["options"].append(self._cur_opt)
+            self._cur_opt = None
+            self._cur_opt_buf = []
+        elif t == "select":
+            self._cur_select = None
+
+    def handle_data(self, data):
+        s = (data or "").strip()
+        if not s:
+            return
+        if self._in_label:
+            self._cur_label_buf.append(s)
+        if self._in_heading:
+            self._cur_heading_buf.append(s)
+        if self._cur_opt is not None:
+            self._cur_opt_buf.append(s)
+
+    def finalized_questions(self):
+        out, seen = [], set()
+        for f in self.fields:
+            fid = f.get("id") or ""
+            label = f.get("label") or self.labels_by_for.get(fid) or f.get("name") or ""
+            label = re.sub(r"\s*\*+\s*$", "", label).strip()
+            name = f.get("name") or fid
+            key = (label.lower(), name.lower(), f.get("type"))
+            if not label or key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "label": label,
+                "name": name,
+                "type": f.get("type") or "input_text",
+                "required": bool(f.get("required")),
+                "options": f.get("options") or [],
+            })
+        return out
+
+
+def _parse_html_form_questions(html_text):
+    insp = _HtmlFormInspector()
+    try:
+        insp.feed(html_text or "")
+    except Exception:
+        pass
+    return insp.finalized_questions(), insp.iframes, insp.forms_count
+
+
+def fetch_lever(slug, job_id, timeout=15, region="us"):
+    api_host = "api.eu.lever.co" if region == "eu" else "api.lever.co"
+    web_host = "jobs.eu.lever.co" if region == "eu" else "jobs.lever.co"
+    api_url = "https://%s/v0/postings/%s/%s" % (api_host, quote(slug, safe=""), quote(str(job_id), safe=""))
     code, data = _get_json(api_url, timeout=timeout)
     if code == 404:
         return {"supported": True, "ats": "Lever", "board": slug, "live": False, "closed_reason": "Posting returned 404 on Lever public API"}
@@ -252,6 +731,12 @@ def fetch_lever(slug, job_id, timeout=15):
     if data.get("additionalPlain"):
         parts.append("\n" + str(data["additionalPlain"]).strip())
     jd = "\n\n".join(p for p in parts if p).strip()
+    apply_url = str(data.get("applyUrl") or "").strip() or ("https://%s/%s/%s/apply" % (web_host, slug, job_id))
+    questions = []
+    if apply_url.startswith("https://%s/" % web_host):
+        qcode, _, _, qbody, _ = _http_request(apply_url, timeout=timeout, allowed_hosts=ALLOWED_ATS_API_HOSTS)
+        if qcode == 200 and qbody:
+            questions, _, _ = _parse_html_form_questions(qbody.decode("utf-8", "replace"))
     return {
         "supported": True,
         "ats": "Lever",
@@ -261,7 +746,76 @@ def fetch_lever(slug, job_id, timeout=15):
         "location": str(cats.get("location") or "").strip(),
         "remote": str(data.get("workplaceType") or "").strip(),
         "employment_type": str(cats.get("commitment") or "").strip(),
-        "apply_url": str(data.get("applyUrl") or "").strip(),
+        "apply_url": apply_url,
+        "jd": jd,
+        "questions": questions,
+        "api_url": api_url,
+    }
+
+
+def fetch_workable(slug, shortcode, timeout=15):
+    base = "https://apply.workable.com/api/v2/accounts/%s/jobs/%s" % (quote(slug, safe=""), quote(str(shortcode), safe=""))
+    code, data = _get_json(base, timeout=timeout)
+    if code == 404:
+        return {"supported": True, "ats": "Workable", "board": slug, "live": False, "closed_reason": "Posting returned 404 on Workable public API"}
+    if code != 200 or not isinstance(data, dict):
+        return {"supported": True, "ats": "Workable", "board": slug, "live": None, "error": "Workable API HTTP %s" % code}
+    parts = [strip_html(data.get("description") or ""), strip_html(data.get("requirements") or ""), strip_html(data.get("benefits") or "")]
+    jd = "\n\n".join(p for p in parts if p).strip()
+    questions = []
+    fcode, fdata = _get_json(base + "/form", timeout=timeout)
+    if fcode == 200 and isinstance(fdata, dict):
+        for ff in fdata.get("form_fields") or []:
+            if isinstance(ff, dict):
+                key = str(ff.get("key") or "")
+                ftype = "input_file" if key in ("resume", "cover_letter") or ff.get("type") == "file" else "input_text"
+                questions.append({"label": str(ff.get("label") or key), "name": key, "type": ftype, "required": bool(ff.get("required")), "options": []})
+        for qq in fdata.get("questions") or []:
+            if isinstance(qq, dict):
+                opts = [{"label": str(c.get("body") or ""), "value": str(c.get("id") or c.get("body") or "")} for c in (qq.get("choices") or []) if isinstance(c, dict)]
+                qtype = str(qq.get("type") or "free_text")
+                ftype = "input_file" if qtype == "file" else ("boolean" if qtype == "boolean" else ("multi_value_single_select" if opts else ("textarea" if qtype == "free_text" else "input_text")))
+                questions.append({"label": str(qq.get("body") or ""), "name": str(qq.get("id") or ""), "type": ftype, "required": bool(qq.get("required")), "options": opts})
+    loc = data.get("location") if isinstance(data.get("location"), dict) else {}
+    loc_str = ", ".join(p for p in (loc.get("city"), loc.get("region"), loc.get("country")) if p)
+    return {
+        "supported": True,
+        "ats": "Workable",
+        "board": slug,
+        "live": True,
+        "title": str(data.get("title") or "").strip(),
+        "location": loc_str,
+        "remote": "Remote" if data.get("remote") else "",
+        "employment_type": str(data.get("type") or "").strip(),
+        "apply_url": "https://apply.workable.com/%s/j/%s/apply/" % (slug, shortcode),
+        "jd": jd,
+        "questions": questions,
+        "api_url": base,
+    }
+
+
+def fetch_smartrecruiters(slug, job_id, timeout=15):
+    api_url = "https://api.smartrecruiters.com/v1/companies/%s/postings/%s" % (quote(slug, safe=""), quote(str(job_id), safe=""))
+    code, data = _get_json(api_url, timeout=timeout)
+    if code == 404:
+        return {"supported": True, "ats": "SmartRecruiters", "board": slug, "live": False, "closed_reason": "Posting returned 404 on SmartRecruiters public API"}
+    if code != 200 or not isinstance(data, dict):
+        return {"supported": True, "ats": "SmartRecruiters", "board": slug, "live": None, "error": "SmartRecruiters API HTTP %s" % code}
+    sections = ((data.get("jobAd") or {}).get("sections") or {})
+    parts = [strip_html((sections.get(k) or {}).get("text") or "") for k in ("companyDescription", "jobDescription", "qualifications", "additionalInformation")]
+    jd = "\n\n".join(p for p in parts if p).strip()
+    loc = data.get("location") if isinstance(data.get("location"), dict) else {}
+    loc_str = str(loc.get("fullLocation") or ", ".join(p for p in (loc.get("city"), loc.get("region"), loc.get("country")) if p))
+    return {
+        "supported": True,
+        "ats": "SmartRecruiters",
+        "board": slug,
+        "live": True,
+        "title": str(data.get("name") or "").strip(),
+        "location": loc_str,
+        "remote": "Remote" if loc.get("remote") else "",
+        "employment_type": str((data.get("typeOfEmployment") or {}).get("label") or "").strip(),
+        "apply_url": str(data.get("applyUrl") or ("https://jobs.smartrecruiters.com/%s/%s" % (slug, job_id))).strip(),
         "jd": jd,
         "questions": [],
         "api_url": api_url,
@@ -269,19 +823,194 @@ def fetch_lever(slug, job_id, timeout=15):
 
 
 def fetch_posting(url, company=None, timeout=15):
-    """Fetch live posting data from official public ATS APIs (Greenhouse, Ashby, Lever)."""
+    """Fetch live posting data from official public ATS APIs (Greenhouse, Ashby, Lever, Workable, SmartRecruiters)."""
     info = parse_ats_url(url, company=company)
     if not info:
         return {
             "supported": False,
-            "ats": None,
+            "ats": detect_ats_name(url),
             "live": None,
-            "reason": "URL is not a Greenhouse, Ashby, or Lever public job board link; inspect in the candidate's signed-in browser.",
+            "reason": "URL does not match a direct Greenhouse, Ashby, Lever, Workable, or SmartRecruiters API pattern; use pre-connect form probe or browser autofill.",
         }
     if info["ats"] == "Greenhouse":
-        return fetch_greenhouse(info["slugs"], info["job_id"], timeout=timeout)
+        return fetch_greenhouse(info["slugs"], info["job_id"], timeout=timeout, region=info.get("region", "us"), guessed=bool(info.get("guessed")))
     if info["ats"] == "Ashby":
         return fetch_ashby(info["slugs"][0], info["job_id"], timeout=timeout)
     if info["ats"] == "Lever":
-        return fetch_lever(info["slugs"][0], info["job_id"], timeout=timeout)
+        return fetch_lever(info["slugs"][0], info["job_id"], timeout=timeout, region=info.get("region", "us"))
+    if info["ats"] == "Workable":
+        return fetch_workable(info["slugs"][0], info["job_id"], timeout=timeout)
+    if info["ats"] == "SmartRecruiters":
+        return fetch_smartrecruiters(info["slugs"][0], info["job_id"], timeout=timeout)
     return {"supported": False, "ats": None, "live": None, "reason": "Unsupported ATS"}
+
+
+CLOSED_TEXT_RE = re.compile(
+    r"no longer accepting applications|this (job|position|role) (is|has) (no longer|expired|closed|been filled)|"
+    r"position has been filled|sorry,?\s+we couldn't find that (job|page)|job posting has expired",
+    re.I,
+)
+LOGIN_WALL_RE = re.compile(
+    r"sign in to (apply|continue)|log in to apply|create an? account to apply|myworkdayjobs\.com/.*/login|"
+    r"sign in with your .* account|already have an account\?.*sign in",
+    re.I,
+)
+ACTIVE_BOT_GATE_RE = re.compile(
+    r"attention required!\s*\|\s*cloudflare|just a moment\.\.\.|verify you are human|"
+    r"additional verification required|enable javascript and cookies to continue|px-captcha|perimeterx",
+    re.I,
+)
+
+
+def probe_application_form(url, company=None, timeout=15):
+    """Deep pre-connect form probe for ANY public job URL.
+
+    1. Runs direct public ATS API fetch when URL matches Greenhouse/Ashby/Lever/Workable/SmartRecruiters.
+    2. Otherwise safely fetches the public URL (blocking SSRF), follows redirects to uncover the
+       real underlying ATS (e.g., LinkedIn/Built In/Lensa/company site -> Greenhouse/Ashby/Workday),
+       checks for embedded ATS iframes (and crawls them if supported!), extracts static HTML form
+       fields, detects login walls / bot gates / closed postings, and classifies `fill_mode`
+       ("auto_ready", "needs_browser_probe", or "hand_fill") with concrete reasons.
+    """
+    raw_url = str(url or "").strip()
+    if not raw_url:
+        return {"ok": False, "error": "No URL to probe", "fill_mode": "hand_fill", "hand_fill_reasons": ["No application URL stored on this role."]}
+
+    # Step 1: Fast path via official ATS API
+    direct = fetch_posting(raw_url, company=company, timeout=timeout)
+    if direct.get("supported"):
+        qs = direct.get("questions") or []
+        reasons = []
+        if direct.get("live") is False:
+            reasons.append(direct.get("closed_reason") or "Posting appears closed")
+        elif direct.get("error"):
+            reasons.append(direct["error"])
+        return {
+            "ok": direct.get("live") is not False and not direct.get("error"),
+            "method": "ats_api",
+            "ats": direct.get("ats"),
+            "live": direct.get("live"),
+            "closed_reason": direct.get("closed_reason"),
+            "final_url": direct.get("apply_url") or raw_url,
+            "jd": direct.get("jd") or "",
+            "questions": qs,
+            "questions_count": len(qs),
+            "has_resume_upload": any(q.get("type") == "input_file" and "cover" not in (q.get("label") or "").lower() for q in qs),
+            "has_cover_upload": any("cover" in (q.get("label") or "").lower() for q in qs),
+            "needs_login": False,
+            "has_bot_gate": False,
+            "multi_step": False,
+            "can_autofill": direct.get("live") is True and direct.get("ats") in AUTOFILL_FRIENDLY_ATS,
+            "fill_mode": "hand_fill" if reasons else "auto_ready",
+            "hand_fill_reasons": reasons,
+            "crawl": direct,
+        }
+
+    # Step 2: Safe public HTTP pre-connect + redirect & DOM inspection
+    code, final_url, ctype, body, err = _http_request(
+        raw_url,
+        headers={"Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"},
+        timeout=timeout,
+        allowed_hosts=None,
+    )
+    if err and code == 0:
+        return {
+            "ok": False,
+            "method": "http_probe",
+            "ats": detect_ats_name(raw_url),
+            "live": None,
+            "final_url": raw_url,
+            "error": err,
+            "questions": [],
+            "questions_count": 0,
+            "can_autofill": False,
+            "fill_mode": "hand_fill",
+            "hand_fill_reasons": ["Pre-connect failed: %s" % err],
+        }
+
+    html_text = body.decode("utf-8", "replace") if body else ""
+    ats = detect_ats_name(final_url, html_text) or detect_ats_name(raw_url)
+    questions, iframes, forms_count = _parse_html_form_questions(html_text)
+
+    # Did redirect or embedded iframe land on a direct-API ATS (Greenhouse/Ashby/Lever/Workable/SmartRecruiters)?
+    embed_urls = [final_url] + [urljoin(final_url, fr["src"]) for fr in iframes if fr.get("src")]
+    for m in re.finditer(r"https?://(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io/[A-Za-z0-9._\-]+/jobs/\d+", html_text):
+        embed_urls.append(m.group(0))
+    for m in re.finditer(r"https?://jobs\.ashbyhq\.com/[A-Za-z0-9._\-]+/[A-Za-z0-9\-]+", html_text):
+        embed_urls.append(m.group(0))
+    for m in re.finditer(r"https?://jobs(?:\.eu)?\.lever\.co/[A-Za-z0-9._\-]+/[A-Za-z0-9\-]+", html_text):
+        embed_urls.append(m.group(0))
+
+    for cand in embed_urls:
+        if cand != raw_url and parse_ats_url(cand, company=company):
+            nested = fetch_posting(cand, company=company, timeout=timeout)
+            if nested.get("supported") and nested.get("live") is True:
+                nqs = nested.get("questions") or []
+                return {
+                    "ok": True,
+                    "method": "redirect_to_ats_api",
+                    "ats": nested.get("ats"),
+                    "live": True,
+                    "final_url": nested.get("apply_url") or cand,
+                    "discovered_apply_url": nested.get("apply_url") or cand,
+                    "jd": nested.get("jd") or "",
+                    "questions": nqs,
+                    "questions_count": len(nqs),
+                    "has_resume_upload": any(q.get("type") == "input_file" and "cover" not in (q.get("label") or "").lower() for q in nqs),
+                    "has_cover_upload": any("cover" in (q.get("label") or "").lower() for q in nqs),
+                    "needs_login": False,
+                    "has_bot_gate": False,
+                    "multi_step": False,
+                    "can_autofill": True,
+                    "fill_mode": "auto_ready",
+                    "hand_fill_reasons": [],
+                    "crawl": nested,
+                }
+
+    plain = strip_html(html_text[:120000])
+    is_closed = code in (404, 410) or bool(CLOSED_TEXT_RE.search(plain[:12000]))
+    has_bot_gate = code in (403, 429) or bool(ACTIVE_BOT_GATE_RE.search(html_text[:25000]))
+    needs_login = bool(LOGIN_WALL_RE.search(plain[:15000])) or (ats in LOGIN_HEAVY_ATS)
+    multi_step = ats in ("Workday", "LinkedIn", "iCIMS", "Oracle ORC", "Taleo", "SuccessFactors")
+
+    reasons = []
+    if is_closed:
+        reasons.append("Posting appears closed or returned HTTP %d." % code if code in (404, 410) else "Page says posting is closed or expired.")
+    if has_bot_gate:
+        reasons.append("Site returned anti-bot verification / HTTP %d; open in your signed-in browser." % code)
+    if ats in ("Lensa", "Built In", "Dice"):
+        reasons.append("Aggregator link (%s): open in browser to reach the employer's direct ATS form." % ats)
+    if ats == "LinkedIn":
+        reasons.append("LinkedIn requires your signed-in browser session (use the JCC Extension on the LinkedIn tab).")
+    if needs_login and ats in LOGIN_HEAVY_ATS:
+        reasons.append("%s typically requires an employer portal login (use 1Password to sign in, then click Autofill in the JCC Extension)." % ats)
+    if not questions and not reasons and ats not in AUTOFILL_FRIENDLY_ATS:
+        reasons.append("Form is JavaScript-rendered (%s); the JCC Extension will inspect and fill the live DOM when opened." % (ats or "custom site"))
+
+    can_autofill = (not is_closed) and (not has_bot_gate) and (
+        ats in AUTOFILL_FRIENDLY_ATS or ats in ("Workday", "LinkedIn", "iCIMS", "Dover") or bool(questions)
+    )
+    fill_mode = "hand_fill" if (is_closed or has_bot_gate or ats in ("Lensa", "Built In", "Dice", "Taleo", "Oracle ORC", "SuccessFactors")) else (
+        "auto_ready" if (questions or ats in AUTOFILL_FRIENDLY_ATS) else "needs_browser_probe"
+    )
+    return {
+        "ok": not is_closed and not has_bot_gate,
+        "method": "http_probe",
+        "http_status": code,
+        "ats": ats,
+        "live": False if is_closed else (True if code == 200 and not has_bot_gate else None),
+        "closed_reason": reasons[0] if is_closed and reasons else None,
+        "final_url": final_url,
+        "questions": questions,
+        "questions_count": len(questions),
+        "forms_count": forms_count,
+        "iframes": [fr["src"] for fr in iframes[:5]],
+        "has_resume_upload": any(q.get("type") == "input_file" and "cover" not in (q.get("label") or "").lower() for q in questions),
+        "has_cover_upload": any("cover" in (q.get("label") or "").lower() for q in questions),
+        "needs_login": needs_login,
+        "has_bot_gate": has_bot_gate,
+        "multi_step": multi_step,
+        "can_autofill": can_autofill,
+        "fill_mode": fill_mode,
+        "hand_fill_reasons": reasons,
+    }

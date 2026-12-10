@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import re
+import tempfile
 
 import markdown as MD
 import profile_rules as PR
@@ -165,7 +166,7 @@ def export_user_md(profile=None, rules=None, facts=None, identity=None, fit=None
             if rule_txt:
                 lines.append("- %s%s" % (rule_txt, suffix))
     else:
-        lines.append("- Use only verified facts from this dossier, the master resume, or the candidate. Never invent dates, titles, employers, or numbers.")
+        lines.append("- *(Add standing rules here, e.g. 'Use verified titles only [never_say: CTO]')*")
     lines.append("")
 
     # Confirmed facts table
@@ -289,11 +290,19 @@ def parse_user_md(text):
 
 
 def write_atomic(path, text):
-    """Write UTF-8 text atomically so readers never see a half-written file."""
-    parent = os.path.dirname(os.path.abspath(path))
+    """Write UTF-8 text atomically on the target's real filesystem without breaking symlinks or racing threads."""
+    real = os.path.realpath(path)
+    parent = os.path.dirname(real)
     os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=".njc-tmp-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, real)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path

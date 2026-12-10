@@ -75,6 +75,7 @@ function Filter({
 
 function JobRow({ job, paused }: { job: Job; paused: boolean }) {
   const toApply = job.status === "To apply"
+  const extUrl = safeUrl(job.apply_url || job.posting_url)
   return (
     <div className="grid grid-cols-[88px_1fr] items-center gap-x-3.5 gap-y-2 border-b px-4 py-3 last:border-b-0 hover:bg-accent/40 md:grid-cols-[88px_1fr_auto]">
       <div className="flex items-center gap-1.5">
@@ -99,11 +100,17 @@ function JobRow({ job, paused }: { job: Job; paused: boolean }) {
         </div>
       </div>
       <div className="col-start-2 flex flex-wrap items-center gap-2 md:col-start-3 md:justify-end">
-        <Button asChild size="sm" variant={toApply ? "default" : "outline"}>
-          <a href={safeUrl(job.apply_url || job.posting_url)} target="_blank" rel="noopener noreferrer">
+        {extUrl === "#" ? (
+          <Button size="sm" variant={toApply ? "default" : "outline"} disabled>
             {toApply ? "Apply ↗" : "Posting ↗"}
-          </a>
-        </Button>
+          </Button>
+        ) : (
+          <Button asChild size="sm" variant={toApply ? "default" : "outline"}>
+            <a href={extUrl} target="_blank" rel="noopener noreferrer">
+              {toApply ? "Apply ↗" : "Posting ↗"}
+            </a>
+          </Button>
+        )}
         <Button asChild size="sm" variant="outline">
           <Link href={jobHref(job.ref)}>Open</Link>
         </Button>
@@ -124,17 +131,20 @@ export default function Page() {
 function JobsPage() {
   // The saved search lives in localStorage, so this part renders in the browser only.
   React.use(browser("The saved search and sort are stored in localStorage."))
-  const { data: jobs } = useJobs()
+  const { data: jobs, error: jobsError } = useJobs()
   const { data: policy } = usePolicy()
   const [q, setQ] = React.useState(() => loadSaved().q)
   const [sort, setSort] = React.useState(() => loadSaved().sort)
   const [status, setStatus] = React.useState(ALL)
   const [fit, setFit] = React.useState(ALL)
+  const [mode, setMode] = React.useState(ALL)
   const [source, setSource] = React.useState(ALL)
   const [tier, setTier] = React.useState(ALL)
 
   React.useEffect(() => {
-    localStorage.setItem(STORE, JSON.stringify({ q, sort }))
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ q, sort }))
+    } catch {}
   }, [q, sort])
 
   const all = jobs ?? []
@@ -147,6 +157,10 @@ function JobsPage() {
       (fit !== "stretch" || isStretch(j)) &&
       (fit !== "main" || !isStretch(j)) &&
       (fit !== "starred" || isStarred(j)) &&
+      (mode === ALL ||
+        (mode === "hand_fill"
+          ? Boolean(j.hand_fill_needed || j.fill_mode === "hand_fill")
+          : (j.fill_mode || "needs_prep") === mode)) &&
       jobMatches(j, q)
   )
   if (sort === "fit") list.sort((a, b) => (b.fit_score || 0) - (a.fit_score || 0))
@@ -154,11 +168,12 @@ function JobsPage() {
   if (sort === "comp") list.sort((a, b) => (b.comp_max || 0) - (a.comp_max || 0))
   if (sort === "updated") list.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
 
-  const filtered = status !== ALL || source !== ALL || tier !== ALL || fit !== ALL
+  const filtered = status !== ALL || source !== ALL || tier !== ALL || fit !== ALL || mode !== ALL
   const hidden = filtered && q ? all.filter((j) => jobMatches(j, q)).length - list.length : 0
   const clearFilters = () => {
     setStatus(ALL)
     setFit(ALL)
+    setMode(ALL)
     setSource(ALL)
     setTier(ALL)
   }
@@ -231,6 +246,17 @@ function JobsPage() {
             ["starred", "Starred only"],
           ]}
         />
+        <Filter
+          label="Autofill mode"
+          value={mode}
+          onChange={setMode}
+          options={[
+            [ALL, "All modes"],
+            ["auto_ready", "Auto-ready"],
+            ["needs_prep", "Needs prep"],
+            ["hand_fill", "Hand fill needed"],
+          ]}
+        />
         <Filter label="Source" value={source} onChange={setSource} options={[[ALL, "All sources"], ...sources.map((s) => [s, s] as const)]} />
         <Filter
           label="Tier"
@@ -263,7 +289,13 @@ function JobsPage() {
           </AlertDescription>
         </Alert>
       )}
-      {!jobs ? (
+      {jobsError ? (
+        <Alert variant="destructive">
+          <AlertDescription>
+            Could not load jobs ({jobsError.message || "server unreachable"}). Check that NixNet Job Command is running and refresh.
+          </AlertDescription>
+        </Alert>
+      ) : !jobs ? (
         <Skeleton className="h-96 w-full" />
       ) : (
         <Card className="gap-0 py-0">

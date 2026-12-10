@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { ChevronDownIcon, FolderOpenIcon } from "lucide-react"
+import { AlertTriangleIcon, CheckCircle2Icon, ChevronDownIcon, DownloadIcon, FolderOpenIcon, RefreshCwIcon, SparklesIcon, ZapIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { CopyButton } from "@/components/job-bits"
@@ -13,7 +13,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { api, refreshAll, safeUrl, useJobPacket, useJobResume } from "@/lib/api"
+import { api, hasAutofillExtension, launchExtensionApply, refreshAll, safeUrl, useJobPacket, useJobResume } from "@/lib/api"
 import type { JobDetail, JobResumeInfo, RevealResult } from "@/lib/types"
 
 const STYLES = ["clean-blue", "cyber-cyan", "minimal-ats"] as const
@@ -31,9 +31,23 @@ export function TailoredResumeCard({
   const { data: packet } = useJobPacket(job.ref)
   const [busy, setBusy] = React.useState<string | null>(null)
   const [styleChoice, setStyleChoice] = React.useState<{ ref: string; value: string } | null>(null)
-  const [withCover, setWithCover] = React.useState(false)
+  const [withCover, setWithCover] = React.useState(true)
   const [draft, setDraft] = React.useState<{ key: string; value: string } | null>(null)
   const [quickAns, setQuickAns] = React.useState<Record<string, string>>({})
+  const [extReady, setExtReady] = React.useState(false)
+  const [prepErrors, setPrepErrors] = React.useState<string[]>([])
+
+  React.useEffect(() => {
+    const check = () => setExtReady(hasAutofillExtension())
+    check()
+    window.addEventListener("njc-extension-ready", check)
+    window.postMessage({ type: "NJC_EXT_PING" }, "*")
+    const t = window.setTimeout(check, 600)
+    return () => {
+      window.removeEventListener("njc-extension-ready", check)
+      window.clearTimeout(t)
+    }
+  }, [])
 
   const style = styleChoice?.ref === job.ref ? styleChoice.value : resume?.style || "clean-blue"
   const draftKey = `${job.ref}:${resume?.updated_at ?? ""}`
@@ -41,7 +55,9 @@ export function TailoredResumeCard({
   const applyUrl = safeUrl(job.apply_url || job.posting_url)
   const revealLabel = resume?.reveal_label || "Show in folder"
   const activeFile = resume?.pdf_file || resume?.md_file || ""
-  const activePath = resume?.pdf_path || resume?.md_path || ""
+  const displayPath = resume?.client_path || resume?.pdf_path || resume?.md_path || ""
+  const clFile = resume?.cover_letter?.pdf_file || ""
+  const clDisplayPath = resume?.cover_letter?.client_path || resume?.cover_letter?.pdf_path || ""
 
   const revealFile = async (target: "resume" | "cover_letter" = "resume") => {
     setBusy(target === "cover_letter" ? "reveal-cl" : "reveal")
@@ -61,8 +77,31 @@ export function TailoredResumeCard({
     }
   }
 
+  const probeForm = async () => {
+    setBusy("probe")
+    setPrepErrors([])
+    try {
+      const r = await api<{ ats?: string; questions_count?: number; fill_mode?: string; hand_fill_reasons?: string[]; live?: boolean }>(
+        `/api/jobs/${encodeURIComponent(job.ref)}/probe`,
+        { method: "POST", body: {} }
+      )
+      if (r.live === false) {
+        toast.error(`Posting appears closed: ${r.hand_fill_reasons?.[0] || "not found"}`)
+      } else if (r.fill_mode === "hand_fill") {
+        toast.warning(`Pre-connect probe: HAND FILL NEEDED (${r.hand_fill_reasons?.[0] || r.ats || "check form"})`)
+      } else {
+        toast(`Probed ${r.ats || "form"} · ${r.questions_count || 0} fields mapped (${r.fill_mode || "ready"})`)
+      }
+      await refreshAll()
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const tailor = async (editedMd?: string) => {
     setBusy(editedMd ? "rebuild" : "tailor")
+    setPrepErrors([])
     try {
       const r = await api<JobResumeInfo>(`/api/jobs/${encodeURIComponent(job.ref)}/resume/tailor`, {
         method: "POST",
@@ -70,18 +109,19 @@ export function TailoredResumeCard({
           style,
           cover_letter: withCover,
           render_pdf: true,
-          reveal: true,
+          reveal: false,
           ...(editedMd ? { markdown: editedMd } : {}),
         },
       })
-      const built = r.pdf_file || r.md_file || "tailored CV"
-      if (r.revealed?.ok) {
-        toast(`Built ${built} · Highlighted in ${r.revealed.engine || "folder"}`)
+      const errs: string[] = []
+      if (r.pdf_error) errs.push(`CV PDF failed: ${r.pdf_error}`)
+      if (r.cover_letter_pdf_error) errs.push(`Cover Letter PDF failed: ${r.cover_letter_pdf_error}`)
+      setPrepErrors(errs)
+      if (errs.length) {
+        toast.error(errs.join(" · "))
       } else {
-        toast(`Built ${built}`)
-        if (r.revealed && !r.revealed.ok && !r.revealed.skipped) {
-          toast.warning(`Could not open ${r.revealed.label || revealLabel}: ${r.revealed.error || "unknown error"}`)
-        }
+        const clPart = r.cover_letter?.pdf_file ? ` + ${r.cover_letter.pdf_file}` : ""
+        toast(`Built ${r.pdf_file || r.md_file}${clPart}`)
       }
       await refreshAll()
     } catch {
@@ -90,35 +130,82 @@ export function TailoredResumeCard({
     }
   }
 
-  const prepareAll = async () => {
-    setBusy("prepare")
+  // ONE-CLICK PREPARE & APPLY:
+  // 1. Pre-connects / probes the real ATS form + builds custom CV PDF + Cover Letter PDF.
+  // 2. Fails loudly if PDF rendering failed, posting is closed, or truth/rule guard tripped.
+  // 3. Hands off to the NixNet Chrome Extension (if installed) to auto-attach both PDFs and
+  //    fill & verify the form, or opens the application URL cleanly with Download PDFs ready.
+  const prepareAndApply = async (autoLaunch: boolean) => {
+    setBusy(autoLaunch ? "apply" : "prepare")
+    setPrepErrors([])
     try {
-      const r = await api<{ live?: boolean; crawl?: { closed_reason?: string; questions_count?: number }; resume?: JobResumeInfo }>(
-        `/api/jobs/${encodeURIComponent(job.ref)}/prepare`,
-        {
-          method: "POST",
-          body: { crawl: true, tailor: true, style, cover_letter: withCover, render_pdf: true, reveal: true },
-        }
-      )
-      if (r.live === false) {
-        toast.warning(`Posting appears gone: ${r.crawl?.closed_reason || "not found"}`)
-      } else {
-        const qn = r.crawl?.questions_count ? `, crawled ${r.crawl.questions_count} form fields` : ""
-        const rev = r.resume?.revealed?.ok ? ` · Highlighted in ${r.resume.revealed.engine || "folder"}` : ""
-        toast(`Prepared ${job.ref}${qn}${r.resume?.pdf_file ? ` · ${r.resume.pdf_file}` : ""}${rev}`)
-        if (r.resume?.revealed && !r.resume.revealed.ok && !r.resume.revealed.skipped) {
-          toast.warning(`Could not open ${r.resume.revealed.label || revealLabel}: ${r.resume.revealed.error || "unknown error"}`)
-        }
-      }
+      const r = await api<{
+        ok?: boolean
+        live?: boolean
+        live_status?: string
+        errors?: string[]
+        crawl?: { ats?: string; closed_reason?: string; questions_count?: number; fill_mode?: string; hand_fill_reasons?: string[] }
+        resume?: JobResumeInfo
+        packet?: { apply_url?: string; hand_fill_needed?: boolean; hand_fill_reasons?: string[]; missing_facts?: { label: string }[] }
+      }>(`/api/jobs/${encodeURIComponent(job.ref)}/prepare`, {
+        method: "POST",
+        body: {
+          crawl: true,
+          tailor: true,
+          style,
+          cover_letter: withCover,
+          render_pdf: true,
+          force_answers: false,
+          reveal: false,
+        },
+      })
+      const errs = [...(r.errors || [])]
+      if (r.resume?.pdf_error) errs.push(`CV PDF failed: ${r.resume.pdf_error}`)
+      if (r.resume?.cover_letter_pdf_error) errs.push(`Cover letter PDF failed: ${r.resume.cover_letter_pdf_error}`)
+      setPrepErrors(errs)
       await refreshAll()
+
+      if (r.live === false) {
+        toast.error(`STOPPED — Posting appears gone: ${r.crawl?.closed_reason || "closed"}`)
+        return
+      }
+      if (!r.ok) {
+        toast.error(`Prep failed loudly: ${errs[0] || "PDF build failed"}`)
+        return
+      }
+
+      const targetUrl = safeUrl(r.packet?.apply_url || applyUrl)
+      if (!autoLaunch) {
+        const qn = r.crawl?.questions_count ? `, ${r.crawl.questions_count} form fields` : ""
+        const cl = r.resume?.cover_letter?.pdf_file ? " + Cover PDF" : ""
+        toast(`Prepared ${job.ref}${qn} · ${r.resume?.pdf_file || "CV"}${cl}`)
+        return
+      }
+
+      if (targetUrl === "#") {
+        toast.error("No application URL stored on this role.")
+        return
+      }
+      onApply?.()
+      if (extReady) {
+        const launch = await launchExtensionApply({ ref: job.ref, applyUrl: targetUrl, prepareFirst: false })
+        if (launch.ok) {
+          toast.success(`Launched ${job.company} — Extension is attaching CV + Cover Letter & autofilling!`)
+          return
+        }
+        toast.warning(`Extension handoff failed (${launch.error || "timeout"}); opening tab directly.`)
+      } else {
+        toast(`CV + Cover Letter ready! Opening ${job.company} (install the Extension in Settings → 1Password & Autofill for 1-click fill).`)
+      }
+      window.open(targetUrl, "_blank", "noopener")
     } catch {
     } finally {
       setBusy(null)
     }
   }
 
-  const saveFact = async (label: string) => {
-    const val = (quickAns[label] || "").trim()
+  const saveFact = async (label: string, preset?: string) => {
+    const val = (preset ?? quickAns[label] ?? "").trim()
     if (!val) return
     setBusy("fact")
     try {
@@ -132,101 +219,215 @@ export function TailoredResumeCard({
     }
   }
 
+  const clearHandFillFlag = async () => {
+    setBusy("clear-hf")
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.ref)}`, {
+        method: "PATCH",
+        body: { hand_fill_needed: false, hand_fill_reason: "" },
+      })
+      toast("Cleared Hand Fill flag")
+      await refreshAll()
+    } catch {
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const analysis = resume?.analysis
   const guard = resume?.guard
   const readiness = packet?.readiness
   const missing = packet?.missing_facts ?? []
+  const ruleWarnings = packet?.rule_warnings ?? []
+  const humanGates = (packet?.human_gates ?? []).filter((g) => g.kind !== "submit")
+  const handFillNeeded = Boolean(packet?.hand_fill_needed || job.hand_fill_needed || prepErrors.length > 0)
+  const handFillReasons = [...new Set([...prepErrors, ...(packet?.hand_fill_reasons ?? []), ...(job.hand_fill_reason ? [job.hand_fill_reason] : [])])]
+  const lastFill = packet?.last_fill_report || job.last_fill_report
+  const opIdent = packet?.onepassword_identity || job.onepassword_identity || ""
+  const nameMode = packet?.identity?.name_mode
 
   return (
-    <Card size={compact ? "sm" : undefined}>
+    <Card size={compact ? "sm" : undefined} className={handFillNeeded ? "border-destructive/50" : undefined}>
       <CardHeader>
         <CardTitle className="flex flex-wrap items-center gap-2 text-lg">
-          <span>Tailored CV &amp; Pre-flight</span>
+          <span>Apply Cockpit &amp; Tailored CV</span>
           {resume?.tailored ? (
             <Badge variant="secondary">{analysis?.archetype || "tailored"}</Badge>
           ) : (
-            <Badge variant="muted">default resume</Badge>
+            <Badge variant="muted">needs CV</Badge>
           )}
+          {resume?.cover_letter?.pdf_file && <Badge variant="secondary">Cover PDF ✓</Badge>}
           {analysis?.coverage_pct != null && <Badge variant="secondary">JD match {analysis.coverage_pct}%</Badge>}
           {readiness && (
-            <Badge variant={readiness.ready_for_autofill ? "secondary" : "warning"}>
-              Ready {readiness.score}%{readiness.missing_count ? ` · ${readiness.missing_count} missing` : ""}
+            <Badge variant={handFillNeeded ? "destructive" : readiness.ready_for_autofill ? "success" : "warning"}>
+              {handFillNeeded
+                ? "HAND FILL NEEDED"
+                : `Ready ${readiness.score}%${readiness.missing_count ? ` · ${readiness.missing_count} missing` : ""}`}
             </Badge>
+          )}
+          {extReady ? (
+            <Badge variant="success">Extension ✓</Badge>
+          ) : (
+            <Link href="/identity">
+              <Badge variant="outline" className="cursor-pointer hover:border-mint">
+                Install Extension →
+              </Badge>
+            </Link>
           )}
           {guard && !guard.ok && <Badge variant="destructive">Guard warnings ({guard.issues.length})</Badge>}
         </CardTitle>
         <CardDescription>
-          Plain-text CV tailored from <code className="font-mono text-xs text-mint">master.md</code> + live ATS field check.
+          One click probes the live ATS form, builds tailored CV + Cover Letter PDFs off your shared NAS resumes folder, and autofills to Review.
           {resume?.is_example && " Using example master.md: add yours in Data & API."}
         </CardDescription>
         <CardAction>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button size="sm" variant="outline" onClick={prepareAll} disabled={!!busy}>
-              {busy === "prepare" ? "Preparing…" : "Prepare all"}
+            <Button size="sm" variant="outline" onClick={probeForm} disabled={!!busy} title="Pre-connect to the live job URL to inspect ATS & form fields">
+              <RefreshCwIcon className="size-3.5" />
+              {busy === "probe" ? "Probing…" : "Probe form"}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => prepareAndApply(false)} disabled={!!busy}>
+              <SparklesIcon className="size-3.5" />
+              {busy === "prepare" ? "Building…" : resume?.tailored ? "Rebuild CV+CL" : "Prepare CV+CL"}
             </Button>
             <Button
               size="default"
-              variant="secondary"
-              className="border border-mint/40 font-semibold"
-              onClick={() => tailor()}
-              disabled={!!busy}
+              className="px-4 font-bold"
+              onClick={() => prepareAndApply(true)}
+              disabled={!!busy || applyUrl === "#"}
             >
-              {busy === "tailor" ? "Tailoring…" : resume?.tailored ? "Re-tailor CV" : "Tailor CV"}
+              <ZapIcon className="size-4" />
+              {busy === "apply" ? "Preparing & Launching…" : extReady ? "Prepare & Autofill ↗" : "Prepare & Apply ↗"}
             </Button>
-            {applyUrl !== "#" ? (
-              <Button asChild size="default" className="px-4 font-bold">
-                <a href={applyUrl} target="_blank" rel="noopener noreferrer" onClick={onApply}>
-                  Apply ↗
-                </a>
-              </Button>
-            ) : (
-              <Button size="default" className="px-4 font-bold" disabled>
-                Apply ↗
-              </Button>
-            )}
           </div>
         </CardAction>
       </CardHeader>
+
       <CardContent className="flex flex-col gap-3">
-        {resume?.tailored && activeFile && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-mint/35 bg-accent/45 px-3 py-2">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">Upload file</span>
-                <code className="truncate font-mono text-sm font-semibold text-mint" title={activePath || activeFile}>
-                  {activeFile}
-                </code>
-              </div>
-              {activePath && (
-                <div className="truncate font-mono text-[11px] text-muted-foreground" title={activePath}>
-                  {activePath}
+        {/* LOUD HAND-FILL / ERROR DIAGNOSTIC BANNER */}
+        {handFillNeeded && (
+          <Alert variant="destructive">
+            <AlertDescription className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-bold">
+                  <AlertTriangleIcon className="size-4 shrink-0" />
+                  HAND FILL REQUIRED — Automation stopped loudly
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {applyUrl !== "#" && (
+                    <Button asChild size="xs" variant="outline">
+                      <a href={applyUrl} target="_blank" rel="noopener noreferrer" onClick={onApply}>
+                        Open manually ↗
+                      </a>
+                    </Button>
+                  )}
+                  <Button size="xs" variant="ghost" onClick={clearHandFillFlag} disabled={!!busy}>
+                    Clear flag
+                  </Button>
                 </div>
+              </div>
+              {!!handFillReasons.length && (
+                <ul className="list-disc space-y-0.5 pl-5 text-xs">
+                  {handFillReasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
               )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                size="xs"
-                variant="secondary"
-                className="border border-mint/35"
-                onClick={() => revealFile("resume")}
-                disabled={!!busy}
-              >
-                <FolderOpenIcon className="size-3" />
-                {busy === "reveal" ? "Opening…" : revealLabel}
-              </Button>
-              {resume.pdf_url && (
-                <Button asChild size="xs" variant="outline">
-                  <a href={resume.pdf_url} target="_blank" rel="noopener noreferrer">
-                    Open PDF ↗
-                  </a>
-                </Button>
-              )}
-              {activePath && <CopyButton text={activePath} label="Copy path" size="xs" />}
-            </div>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {/* LAST AUTOFILL VERIFICATION RESULT (SUCCESS) */}
+        {lastFill && lastFill.ok && !handFillNeeded && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-mint/40 bg-mint/10 px-3 py-2 text-xs">
+            <span className="flex items-center gap-1.5 font-medium text-mint">
+              <CheckCircle2Icon className="size-4 shrink-0" />
+              Autofill verified ({lastFill.at.replace("T", " ")}): {lastFill.uploaded_count || 0} file(s) attached, {lastFill.filled_count || 0} fields verified. Stopped at Review.
+            </span>
           </div>
         )}
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <div className="flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs">
+
+        {/* TAILORED CV + COVER LETTER FILES BAR (REMOTE TAILSCALE SAFE!) */}
+        {(resume?.tailored || resume?.default_resume_url) && (
+          <div className="flex flex-col gap-2 rounded-lg border border-mint/35 bg-accent/45 px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                    {resume?.tailored ? "Tailored CV" : "Default CV"}
+                  </span>
+                  <code className="truncate font-mono text-sm font-semibold text-mint" title={displayPath || activeFile}>
+                    {activeFile || resume?.default_resume}
+                  </code>
+                </div>
+                {displayPath && (
+                  <div className="truncate font-mono text-[11px] text-muted-foreground" title={displayPath}>
+                    {displayPath}
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(resume?.download_url || resume?.default_resume_url) && (
+                  <Button asChild size="xs" variant="secondary" className="border border-mint/40 font-semibold">
+                    <a href={resume.download_url || resume.default_resume_url || "#"} download={activeFile || undefined}>
+                      <DownloadIcon className="size-3" />
+                      Download CV PDF
+                    </a>
+                  </Button>
+                )}
+                {resume?.pdf_url && (
+                  <Button asChild size="xs" variant="outline">
+                    <a href={resume.pdf_url} target="_blank" rel="noopener noreferrer">
+                      Preview ↗
+                    </a>
+                  </Button>
+                )}
+                {displayPath && <CopyButton text={displayPath} label="Copy NAS path" size="xs" />}
+                {resume?.can_reveal && (
+                  <Button size="xs" variant="outline" onClick={() => revealFile("resume")} disabled={!!busy}>
+                    <FolderOpenIcon className="size-3" />
+                    {busy === "reveal" ? "Opening…" : revealLabel}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {clFile && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">Cover Letter</span>
+                    <code className="truncate font-mono text-xs font-semibold text-mint" title={clDisplayPath || clFile}>
+                      {clFile}
+                    </code>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {resume?.cover_letter?.download_url && (
+                    <Button asChild size="xs" variant="secondary" className="border border-mint/30">
+                      <a href={resume.cover_letter.download_url} download={clFile}>
+                        <DownloadIcon className="size-3" />
+                        Download Cover PDF
+                      </a>
+                    </Button>
+                  )}
+                  {resume?.cover_letter?.pdf_url && (
+                    <Button asChild size="xs" variant="outline">
+                      <a href={resume.cover_letter.pdf_url} target="_blank" rel="noopener noreferrer">
+                        Preview ↗
+                      </a>
+                    </Button>
+                  )}
+                  {resume?.cover_letter?.text && <CopyButton text={resume.cover_letter.text} label="Copy letter" size="xs" />}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* STYLE, COVER LETTER TOGGLE & 1PASSWORD IDENTITY STRIP */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex items-center gap-1 rounded-md border px-1.5 py-0.5">
             <span className="text-muted-foreground">Style:</span>
             {STYLES.map((s) => (
               <button
@@ -243,39 +444,20 @@ export function TailoredResumeCard({
               </button>
             ))}
           </div>
-          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+          <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
             <input type="checkbox" checked={withCover} onChange={(e) => setWithCover(e.target.checked)} />
-            <span>+ Cover letter PDF</span>
+            <span>+ Cover Letter PDF</span>
           </label>
-          {resume?.html_url && (
-            <Button asChild size="xs" variant="outline">
-              <a href={resume.html_url} target="_blank" rel="noopener noreferrer">
-                HTML ↗
-              </a>
-            </Button>
-          )}
-          {resume?.md_url && (
-            <Button asChild size="xs" variant="outline">
-              <a href={resume.md_url} download={resume.md_file || undefined}>
-                .md
-              </a>
-            </Button>
-          )}
-          {resume?.cover_letter?.pdf_url && (
-            <>
-              <Button asChild size="xs" variant="outline">
-                <a href={resume.cover_letter.pdf_url} target="_blank" rel="noopener noreferrer">
-                  Cover letter PDF ↗
-                </a>
-              </Button>
-              <Button size="xs" variant="outline" onClick={() => revealFile("cover_letter")} disabled={!!busy}>
-                <FolderOpenIcon className="size-3" />
-                {busy === "reveal-cl" ? "Opening…" : "Show letter"}
-              </Button>
-            </>
+          {opIdent && (
+            <span className="ml-auto flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 font-mono">
+              <span className="text-muted-foreground">1Password ({nameMode || "auto"}):</span>
+              <b className="text-foreground">{opIdent}</b>
+              <CopyButton text={opIdent} label="copy" size="xs" />
+            </span>
           )}
         </div>
 
+        {/* RULE WARNINGS & TRUTH GUARD */}
         {guard && !guard.ok && (
           <Alert variant="destructive">
             <AlertDescription>
@@ -283,7 +465,16 @@ export function TailoredResumeCard({
             </AlertDescription>
           </Alert>
         )}
+        {!!ruleWarnings.length && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              <b>Profile Rule Violations ({ruleWarnings.length}):</b>{" "}
+              {ruleWarnings.map((w) => `${w.label} (${w.hits.map((h) => h.phrase).join(", ")})`).join(" · ")}
+            </AlertDescription>
+          </Alert>
+        )}
 
+        {/* KEYWORD MATCH / GAPS */}
         {!!analysis?.matched?.length && (
           <div className="flex flex-wrap items-center gap-1 text-xs">
             <span className="mr-1 font-mono text-muted-foreground">matched:</span>
@@ -305,6 +496,7 @@ export function TailoredResumeCard({
           </div>
         )}
 
+        {/* ALL MISSING REQUIRED FACTS (NO TRUNCATION + CLICKABLE DROPDOWN OPTIONS!) */}
         {!!missing.length && (
           <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -313,30 +505,55 @@ export function TailoredResumeCard({
                 All confirmed facts
               </Link>
             </div>
-            {missing.slice(0, 6).map((m) => (
-              <div key={m.label} className="flex flex-wrap items-center gap-2">
-                <span className="min-w-44 flex-1 text-xs">
-                  {m.label}
-                  {!!m.options?.length && (
-                    <span className="ml-1 text-muted-foreground">({m.options.slice(0, 4).join(" / ")})</span>
-                  )}
-                </span>
-                <Input
-                  aria-label={m.label}
-                  placeholder="Confirm answer to save to user.md…"
-                  className="h-8 min-w-48 flex-1 text-xs"
-                  value={quickAns[m.label] || ""}
-                  onChange={(e) => setQuickAns((cur) => ({ ...cur, [m.label]: e.target.value }))}
-                />
-                <Button size="xs" variant="outline" disabled={!!busy || !(quickAns[m.label] || "").trim()} onClick={() => saveFact(m.label)}>
-                  Save fact
-                </Button>
+            {missing.map((m) => (
+              <div key={m.label} className="flex flex-col gap-1.5 border-t border-warning/20 pt-2 first:border-t-0 first:pt-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="min-w-44 flex-1 text-xs font-medium">{m.label}</span>
+                  <Input
+                    aria-label={m.label}
+                    placeholder={m.suggested ? `Suggested: ${m.suggested}` : "Confirm answer to save to user.md…"}
+                    className="h-8 min-w-48 flex-1 text-xs"
+                    value={quickAns[m.label] ?? m.suggested ?? ""}
+                    onChange={(e) => setQuickAns((cur) => ({ ...cur, [m.label]: e.target.value }))}
+                  />
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={!!busy || !(quickAns[m.label] ?? m.suggested ?? "").trim()}
+                    onClick={() => saveFact(m.label, quickAns[m.label] ?? m.suggested)}
+                  >
+                    Save fact
+                  </Button>
+                </div>
+                {!!m.options?.length && (
+                  <div className="flex flex-wrap gap-1">
+                    {m.options.slice(0, 10).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => saveFact(m.label, opt)}
+                        className="rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] hover:border-mint hover:text-mint"
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             ))}
           </div>
         )}
 
-        {resume?.tailored && !compact && (
+        {/* HUMAN CONSENT / REVIEW GATES */}
+        {!!humanGates.length && (
+          <div className="rounded-lg border border-border/70 bg-card/60 px-3 py-2 text-xs text-muted-foreground">
+            <b className="text-foreground">Human-only gates left for your click ({humanGates.length}):</b>{" "}
+            {humanGates.map((g) => g.label).join(" · ")}
+          </div>
+        )}
+
+        {/* INLINE TAILORED .MD + COVER LETTER EDITOR (AVAILABLE IN BOTH QUEUE AND JOB PAGE!) */}
+        {resume?.tailored && (
           <Collapsible>
             <CollapsibleTrigger className="group flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
               <ChevronDownIcon className="size-3.5 transition-transform group-data-[state=closed]:-rotate-90" />
@@ -354,7 +571,7 @@ export function TailoredResumeCard({
                   {busy === "rebuild" ? "Rebuilding…" : "Save .md & Rebuild PDF"}
                 </Button>
                 <span className="text-xs text-muted-foreground">
-                  Runs truth &amp; profile-rule guard before compiling.
+                  Runs truth &amp; profile-rule guard before compiling to shared NAS folder.
                 </span>
               </div>
             </CollapsibleContent>

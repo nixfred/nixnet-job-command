@@ -47,6 +47,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
   return (
     <html
       lang="en"
+      data-njc-app="1"
       suppressHydrationWarning
       className={`dark antialiased ${inter.variable} ${grotesk.variable} ${jetbrains.variable}`}
     >

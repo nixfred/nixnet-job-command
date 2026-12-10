@@ -289,16 +289,21 @@ def proud_project(job):
 
 def cover_letter(job):
     p = profile()
-    greet = p.get("cover_greeting") or "Hello,"
-    close = p.get("cover_close") or "Thank you for your time. I would welcome a conversation."
-    body = join_sents([
+    greet = clean(p.get("cover_greeting") or "Hello,")
+    close = clean(p.get("cover_close") or "Thank you for your time. I would welcome a conversation.")
+    opening = join_sents([
         "I am applying for the %s role at %s." % (role_name(job), company_name(job)),
         hook_for(job) or why_here(job),
+    ])
+    middle = join_sents([
         role_hook(job),
         theme_clause(job),
-    ] + proofs_text(job, 1) + [location_line(), close])
-    letter = "%s\n\n%s" % (greet, fit_words(body, lo=90, hi=170, extras=proofs_text(job, 3)))
-    return clean(letter)
+    ] + proofs_text(job, 2))
+    closing = join_sents([location_line(), close])
+    p1 = fit_words(opening, lo=40, hi=95, extras=proofs_text(job, 1))
+    p2 = fit_words(middle, lo=45, hi=95, extras=proofs_text(job, 3)) if middle else ""
+    paras = [x for x in (greet, p1, p2, closing) if x]
+    return "\n\n".join(paras)
 
 
 def additional(job):

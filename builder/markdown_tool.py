@@ -45,7 +45,7 @@ def collect(folder):
     for root, dirs, names in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for n in sorted(names):
-            if n.lower().endswith(".md"):
+            if not n.startswith(".") and n.lower().endswith(".md"):
                 fp = os.path.join(root, n)
                 with open(fp, encoding="utf-8", errors="replace") as f:
                     files.append({"name": os.path.relpath(fp, os.path.dirname(os.path.abspath(folder))), "text": f.read()})
@@ -54,7 +54,7 @@ def collect(folder):
 
 def main():
     p = argparse.ArgumentParser(description="Export roles to Markdown files, or import a folder of them.")
-    p.add_argument("--url", default=os.environ.get("NJC_URL") or "http://127.0.0.1:%s" % (os.environ.get("NJC_PORT") or 8742))
+    p.add_argument("--url", default=os.environ.get("NJC_URL") or os.environ.get("JCC_URL") or "http://127.0.0.1:%s" % (os.environ.get("NJC_PORT") or os.environ.get("JCC_PORT") or 8742))
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("export", help="write one .md per role into the app's Markdown folder")
     imp = sub.add_parser("import", help="read a folder of .md files into the app")

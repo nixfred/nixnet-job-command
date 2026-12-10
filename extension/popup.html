@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>NixNet Job Command Autofill</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 14px;
+      background: #0a0f18;
+      color: #e2e8f0;
+      font-family: ui-monospace, 'JetBrains Mono', Menlo, monospace;
+      font-size: 12px;
+    }
+    h1 { margin: 0 0 8px; font-size: 14px; color: #00f0b5; letter-spacing: 0.04em; }
+    .box { background: #111927; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    label { display: block; color: #94a3b8; font-size: 11px; margin-bottom: 4px; }
+    input {
+      width: 100%;
+      background: #070b12;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: inherit;
+      font-size: 12px;
+    }
+    .row { display: flex; gap: 6px; margin-top: 8px; }
+    button {
+      flex: 1;
+      background: #00f0b5;
+      color: #041019;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.sec { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .status { font-size: 11px; margin-top: 6px; color: #94a3b8; word-break: break-word; }
+    .ok { color: #6ee7b7; }
+    .err { color: #fda4af; }
+    .small { font-size: 10px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <h1>NIXNET JOB COMMAND</h1>
+  <div class="box">
+    <label for="serverUrl">JCC Server URL (Tailscale or localhost)</label>
+    <input id="serverUrl" type="url" placeholder="https://jobs.tailnet.ts.net:8744" />
+    <div class="row">
+      <button id="btnSave" class="sec">Save &amp; Test</button>
+      <button id="btnOpen" class="sec">Open JCC ↗</button>
+    </div>
+    <div id="connStatus" class="status">Checking connection…</div>
+  </div>
+
+  <div class="box">
+    <label for="jobRef">Job Ref for Current Tab</label>
+    <input id="jobRef" type="text" placeholder="J-506 (auto-matched from URL)" />
+    <div class="row">
+      <button id="btnFill">Prepare &amp; Autofill Now</button>
+    </div>
+    <div id="tabStatus" class="status">Inspecting active tab…</div>
+  </div>
+
+  <div class="small">
+    Auto-attaches tailored CV + Cover Letter PDFs over Tailscale, verifies every filled field, fails loudly to JCC, and ALWAYS stops before Submit &amp; legal consents.
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

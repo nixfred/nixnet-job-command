@@ -1,0 +1,7 @@
+{
+  "server_url": "http://127.0.0.1:8742",
+  "app_name": "NixNet Job Command",
+  "vault": "Identity",
+  "client_resume_root": "",
+  "version": "0.7.0"
+}

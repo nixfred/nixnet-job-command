@@ -11,7 +11,7 @@ export const NAV = [
 
 // Pages under Settings, in the order the hub lists them.
 export const SETTINGS_PAGES = [
-  { href: "/identity", label: "1Password identity", blurb: "The identity that fills application forms, and the fields it holds." },
+  { href: "/identity", label: "1Password & autofill", blurb: "1Password identity sync across every machine and the 1-click Chrome/Brave autofill extension." },
   { href: "/rules", label: "Profile rules", blurb: "What may be said in an application, phrases never to use, and answers you have confirmed." },
   { href: "/skills", label: "Agent skills", blurb: "What your coding agent can do with this app, and what to type to make it happen." },
   { href: "/limits", label: "Company limits", blurb: "Caps like “2 applications per 90 days”, and companies you’ve paused." },
