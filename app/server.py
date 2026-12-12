@@ -1374,7 +1374,12 @@ def probe_job_form_unlocked(ref, b, actor="form-probe"):
     if not url:
         return {"ref": ref, "ok": False, "fill_mode": "hand_fill", "hand_fill_reasons": ["Job has no apply_url or posting_url"]}
 
-    probe = ATS.probe_application_form(url, company=j.get("company"))
+    probe = ATS.probe_application_form(
+        url,
+        company=j.get("company"),
+        role=j.get("role"),
+        location=j.get("location") or "",
+    )
     probe["ref"] = ref
     probe["probed_at"] = now()
     stored_probe = {k: v for k, v in probe.items() if k not in ("jd", "questions", "crawl")}
@@ -1393,6 +1398,8 @@ def probe_job_form_unlocked(ref, b, actor="form-probe"):
             if probe.get("questions"):
                 patch["questions"] = probe["questions"]
             if probe.get("discovered_apply_url"):
+                if not j.get("posting_url") and j.get("apply_url") and j.get("apply_url") != probe["discovered_apply_url"]:
+                    patch["posting_url"] = j["apply_url"]
                 patch["apply_url"] = probe["discovered_apply_url"]
             elif (probe.get("crawl") or {}).get("apply_url") and not j.get("apply_url"):
                 patch["apply_url"] = probe["crawl"]["apply_url"]

@@ -397,6 +397,35 @@ class AutomationUnitTests(unittest.TestCase):
         self.assertFalse(AIA.is_draftable_question("LinkedIn Profile", "input_text"))
         self.assertFalse(AIA.is_draftable_question("Longitude", "input_hidden"))
 
+    def test_v072_board_discovery_region_guard_and_slugs(self):
+        slugs = ATS._company_board_slugs("Together AI")
+        self.assertIn("togetherai", slugs)
+        self.assertIn("together", slugs)
+
+        # High similarity matches same-region role
+        sc_ok = ATS._score_board_match(
+            "Forward Deployed Engineer, Applied AI", "Remote US",
+            "Forward Deployed Engineer - Applied AI", "San Francisco, CA / Remote",
+        )
+        self.assertGreaterEqual(sc_ok, 0.8)
+
+        # Strict region guard rejects EMEA posting when target role is US/Remote
+        sc_emea = ATS._score_board_match(
+            "Senior Solutions Engineer, Enterprise", "Remote US",
+            "Senior Solutions Engineer, Enterprise - EMEA", "London, UK",
+        )
+        self.assertEqual(sc_emea, 0.0)
+
+        # Mocked Greenhouse board discovery upgrades aggregator link
+        fake_gh = (200, {"jobs": [
+            {"title": "Forward Deployed Engineer, Applied AI", "location": {"name": "Remote US"}, "absolute_url": "https://job-boards.greenhouse.io/togetherai/jobs/5302781007"},
+        ]})
+        with mock.patch.object(ATS, "_get_json", return_value=fake_gh):
+            hit = ATS.discover_company_ats_job("Together AI", "Forward Deployed Engineer, Applied AI", "Remote US")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["ats"], "Greenhouse")
+        self.assertIn("togetherai/jobs/5302781007", hit["url"])
+
 
 class AutomationApiTests(unittest.TestCase):
     @classmethod

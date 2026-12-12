@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2 - 2026-12-11
+
+Automatic ATS board discovery for LinkedIn/aggregator roles, LinkedIn public guest JD/status extraction, and headless Chromium DOM pre-crawling.
+
+- **Direct ATS Board Discovery (`app/ats_fetch.py: discover_company_ats_job`)**: when probing LinkedIn, Built In, Lensa, or Dice links, automatically queries official public Greenhouse, Ashby, and Lever board endpoints with strict title + region guards (preventing EMEA/APAC mismatches on US roles) to upgrade aggregator links directly into the employer's live ATS form URL and complete question schema.
+- **LinkedIn Public Guest JD & Status (`app/ats_fetch.py: fetch_linkedin_guest`)**: when no public ATS board matches a LinkedIn role, pulls full JD text, live/closed status, and Easy Apply vs Offsite classification from LinkedIn's unauthenticated guest snippet (429-safe, never bypasses logins or CAPTCHAs).
+- **Headless Chromium JS DOM Pre-Crawler (`app/ats_fetch.py: probe_dom_with_chromium`)**: for JS-only direct career pages returning zero static HTML inputs, runs SSRF-validated local headless Chromium (`--disable-gpu`) to render form controls and uncover embedded Greenhouse/Ashby/Lever iframes.
+
 ## 0.7.1 - 2026-12-09
 
 Grounded AI pre-scanner for open-ended form questions and live ATS field-mapping/autofill fixes.

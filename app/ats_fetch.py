@@ -23,8 +23,11 @@ import html
 from html.parser import HTMLParser
 import ipaddress
 import json
+import os
 import re
+import shutil
 import socket
+import subprocess
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, quote, urljoin, urlparse
@@ -860,17 +863,221 @@ ACTIVE_BOT_GATE_RE = re.compile(
     r"additional verification required|enable javascript and cookies to continue|px-captcha|perimeterx",
     re.I,
 )
+FOREIGN_REGION_RE = re.compile(
+    r"\b(emea|europe|uk|united\s+kingdom|london|paris|france|germany|munich|berlin|dublin|ireland|"
+    r"netherlands|amsterdam|spain|madrid|italy|sweden|poland|apac|singapore|tokyo|japan|korea|"
+    r"australia|sydney|melbourne|india|bengaluru|bangalore|hyderabad|brazil|latam|mexico|canada|"
+    r"toronto|vancouver|montreal|israel|tel\s+aviv|anz|dach|nordics)\b",
+    re.I,
+)
+TITLE_STOPWORDS = frozenset((
+    "the", "and", "for", "of", "at", "in", "a", "an", "to", "with", "on", "us", "usa", "remote", "hybrid",
+))
 
 
-def probe_application_form(url, company=None, timeout=15):
+def _company_board_slugs(company):
+    """Derive clean candidate slugs for public Greenhouse/Ashby/Lever boards from a company name."""
+    raw = str(company or "").strip()
+    if not raw:
+        return []
+    # Strip trailing parentheticals like "IPEX (Aliaxis)"
+    base = re.sub(r"\([^)]*\)", " ", raw).strip()
+    cands = []
+    def add(s):
+        s = re.sub(r"[^a-z0-9\-]+", "", s.lower()).strip("-")
+        if s and len(s) >= 2 and SAFE_SLUG.match(s) and s not in cands:
+            cands.append(s)
+
+    joined = re.sub(r"[^a-z0-9]+", "", base.lower())
+    hyphen = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
+    add(joined)
+    if hyphen != joined:
+        add(hyphen)
+    stripped = re.sub(r"\b(inc|llc|ltd|corp|corporation|co|company|technologies|technology|systems|software|labs|data|ai|cloud|hq|group|networks|security)\b", " ", base, flags=re.I)
+    s_joined = re.sub(r"[^a-z0-9]+", "", stripped.lower())
+    if s_joined and len(s_joined) >= 3:
+        add(s_joined)
+    words = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", base)]
+    if len(words) >= 2 and len(words[0]) >= 4:
+        add(words[0])
+    return cands[:4]
+
+
+def _title_tokens(s):
+    return {w for w in re.findall(r"[a-z0-9]+", str(s or "").lower()) if len(w) > 1 and w not in TITLE_STOPWORDS}
+
+
+def _score_board_match(target_role, target_location, cand_title, cand_location):
+    """Return similarity score in [0, 1], or 0.0 if region/role mismatch."""
+    t_toks = _title_tokens(target_role)
+    c_toks = _title_tokens(cand_title)
+    if not t_toks or not c_toks:
+        return 0.0
+    # Strict region guard: never match an EMEA/APAC/foreign posting to a US/unspecified target role.
+    target_ctx = "%s %s" % (target_role or "", target_location or "")
+    cand_ctx = "%s %s" % (cand_title or "", cand_location or "")
+    cand_regs = {m.group(1).lower() for m in FOREIGN_REGION_RE.finditer(cand_ctx)}
+    if cand_regs:
+        target_regs = {m.group(1).lower() for m in FOREIGN_REGION_RE.finditer(target_ctx)}
+        if not (cand_regs & target_regs):
+            return 0.0
+    inter = len(t_toks & c_toks)
+    if inter == 0:
+        return 0.0
+    prec = inter / float(len(c_toks))
+    rec = inter / float(len(t_toks))
+    f1 = (2.0 * prec * rec) / (prec + rec)
+    tn = " ".join(sorted(t_toks))
+    cn = " ".join(sorted(c_toks))
+    if tn == cn or str(target_role or "").strip().lower() == str(cand_title or "").strip().lower():
+        return 1.0
+    return f1
+
+
+def discover_company_ats_job(company, role, location="", timeout=8):
+    """For LinkedIn/Built In/Lensa/Dice aggregator links, query official public Greenhouse/Ashby/Lever boards
+    to discover the employer's direct official ATS posting URL and exact form schema.
+    """
+    if not company or not role:
+        return None
+    slugs = _company_board_slugs(company)
+    if not slugs:
+        return None
+    best = None
+    for slug in slugs:
+        # 1. Greenhouse public board list
+        code, data = _get_json("https://boards-api.greenhouse.io/v1/boards/%s/jobs" % quote(slug, safe=""), timeout=timeout)
+        if code == 200 and isinstance(data, dict) and data.get("jobs"):
+            for it in data["jobs"]:
+                if not isinstance(it, dict):
+                    continue
+                loc = (it.get("location") or {}).get("name") if isinstance(it.get("location"), dict) else ""
+                sc = _score_board_match(role, location, it.get("title"), loc)
+                if sc >= 0.62 and (not best or sc > best["score"]):
+                    u = str(it.get("absolute_url") or "").strip()
+                    if u:
+                        best = {"score": sc, "ats": "Greenhouse", "slug": slug, "url": u, "title": it.get("title")}
+            if best and best["score"] >= 0.8:
+                return best
+
+        # 2. Ashby public board list
+        code, data = _get_json("https://api.ashbyhq.com/posting-api/job-board/%s" % quote(slug, safe=""), timeout=timeout)
+        if code == 200 and isinstance(data, dict) and data.get("jobs"):
+            for it in data["jobs"]:
+                if not isinstance(it, dict):
+                    continue
+                loc = str(it.get("location") or "")
+                sc = _score_board_match(role, location, it.get("title"), loc)
+                if sc >= 0.62 and (not best or sc > best["score"]):
+                    u = str(it.get("applyUrl") or it.get("jobUrl") or "").strip()
+                    if u:
+                        best = {"score": sc, "ats": "Ashby", "slug": slug, "url": u, "title": it.get("title")}
+            if best and best["score"] >= 0.8:
+                return best
+
+        # 3. Lever public board list
+        code, data = _get_json("https://api.lever.co/v0/postings/%s?mode=json" % quote(slug, safe=""), timeout=timeout)
+        if code == 200 and isinstance(data, list) and data:
+            for it in data:
+                if not isinstance(it, dict):
+                    continue
+                loc = str((it.get("categories") or {}).get("location") or "")
+                sc = _score_board_match(role, location, it.get("text"), loc)
+                if sc >= 0.62 and (not best or sc > best["score"]):
+                    u = str(it.get("applyUrl") or it.get("hostedUrl") or "").strip()
+                    if u:
+                        best = {"score": sc, "ats": "Lever", "slug": slug, "url": u, "title": it.get("text")}
+            if best and best["score"] >= 0.8:
+                return best
+    return best
+
+
+def fetch_linkedin_guest(url, timeout=12):
+    """Fetch public unauthenticated LinkedIn guest job-view snippet for JD, live/closed status, and Easy Apply hint."""
+    m = re.search(r"/jobs/view/(?:[^/]*-)?(\d+)", str(url or ""))
+    if not m:
+        return None
+    jid = m.group(1)
+    guest_url = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/%s" % jid
+    code, _final, _ct, body, err = _http_request(
+        guest_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        },
+        timeout=timeout,
+        allowed_hosts=frozenset(("www.linkedin.com", "linkedin.com")),
+    )
+    if code != 200 or not body:
+        return {"ok": False, "http_status": code, "error": err or ("HTTP %d" % code), "live": None}
+    html_text = body.decode("utf-8", "replace")
+    closed = bool(re.search(r"no longer accepting applications", html_text, re.I))
+    easy_apply = bool(re.search(r"apply-button--easy|easy\s+apply", html_text, re.I)) and not bool(
+        re.search(r"apply-link-offsite|offsite-apply-icon", html_text, re.I)
+    )
+    jd = ""
+    dm = re.search(r'class="show-more-less-html__markup[^"]*"[^>]*>([\s\S]*?)</div>', html_text, re.I)
+    if dm:
+        jd = strip_html(dm.group(1))
+    return {
+        "ok": True,
+        "http_status": 200,
+        "live": (not closed),
+        "closed_reason": "LinkedIn guest page says no longer accepting applications" if closed else None,
+        "easy_apply": easy_apply,
+        "jd": jd,
+    }
+
+
+def _find_headless_chromium():
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser", "brave"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def probe_dom_with_chromium(url, timeout=16):
+    """Render a public JS-heavy job page in headless Chromium (--disable-gpu, CPU-only) to inspect rendered form controls & iframes."""
+    if os.environ.get("NJC_NO_HEADLESS_PROBE") == "1":
+        return None
+    ok, _err = _validate_public_url(url)
+    if not ok:
+        return None
+    chrome = _find_headless_chromium()
+    if not chrome:
+        return None
+    cmd = [
+        chrome,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--virtual-time-budget=4500",
+        "--dump-dom",
+        url,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 200:
+            return proc.stdout[:2 * 1024 * 1024]
+    except Exception:
+        return None
+    return None
+
+
+def probe_application_form(url, company=None, role=None, location="", timeout=15):
     """Deep pre-connect form probe for ANY public job URL.
 
     1. Runs direct public ATS API fetch when URL matches Greenhouse/Ashby/Lever/Workable/SmartRecruiters.
-    2. Otherwise safely fetches the public URL (blocking SSRF), follows redirects to uncover the
-       real underlying ATS (e.g., LinkedIn/Built In/Lensa/company site -> Greenhouse/Ashby/Workday),
-       checks for embedded ATS iframes (and crawls them if supported!), extracts static HTML form
-       fields, detects login walls / bot gates / closed postings, and classifies `fill_mode`
-       ("auto_ready", "needs_browser_probe", or "hand_fill") with concrete reasons.
+    2. For LinkedIn/Built In/Lensa/Dice aggregator URLs, checks official public Greenhouse/Ashby/Lever
+       boards for an exact title+region match to upgrade straight to the employer's live ATS form!
+    3. For LinkedIn links without a discovered public board, checks LinkedIn's public guest snippet for
+       JD, live/closed status, and Easy Apply vs Offsite classification.
+    4. Otherwise safely fetches the public URL (blocking SSRF), follows redirects & embedded ATS iframes,
+       optionally renders JS-only career pages with local headless Chromium (--disable-gpu), extracts form
+       fields, detects login walls/bot gates/closed postings, and classifies `fill_mode`.
     """
     raw_url = str(url or "").strip()
     if not raw_url:
@@ -906,6 +1113,70 @@ def probe_application_form(url, company=None, timeout=15):
             "crawl": direct,
         }
 
+    initial_ats = detect_ats_name(raw_url)
+
+    # Step 1B: Aggregator unwrap via official public Greenhouse / Ashby / Lever boards!
+    if initial_ats in ("LinkedIn", "Built In", "Lensa", "Dice") and company and role:
+        disc = discover_company_ats_job(company, role, location=location, timeout=min(timeout, 8))
+        if disc and disc.get("url"):
+            nested = fetch_posting(disc["url"], company=company, timeout=timeout)
+            if nested.get("supported") and nested.get("live") is True:
+                nqs = nested.get("questions") or []
+                return {
+                    "ok": True,
+                    "method": "board_discovery_ats_api",
+                    "ats": nested.get("ats"),
+                    "live": True,
+                    "final_url": nested.get("apply_url") or disc["url"],
+                    "discovered_apply_url": nested.get("apply_url") or disc["url"],
+                    "discovered_title": disc.get("title"),
+                    "jd": nested.get("jd") or "",
+                    "questions": nqs,
+                    "questions_count": len(nqs),
+                    "has_resume_upload": any(q.get("type") == "input_file" and "cover" not in (q.get("label") or "").lower() for q in nqs),
+                    "has_cover_upload": any("cover" in (q.get("label") or "").lower() for q in nqs),
+                    "needs_login": False,
+                    "has_bot_gate": False,
+                    "multi_step": False,
+                    "can_autofill": True,
+                    "fill_mode": "auto_ready",
+                    "hand_fill_reasons": [],
+                    "crawl": nested,
+                }
+
+    # Step 1C: LinkedIn public guest jobPosting endpoint (pulls JD + live/closed + Easy Apply hint!)
+    if initial_ats == "LinkedIn":
+        li = fetch_linkedin_guest(raw_url, timeout=min(timeout, 12))
+        if li and li.get("ok"):
+            is_closed = li.get("live") is False
+            easy = bool(li.get("easy_apply"))
+            reasons = []
+            if is_closed:
+                reasons.append(li.get("closed_reason") or "LinkedIn posting is closed.")
+            elif easy:
+                reasons.append("LinkedIn Easy Apply: open in your signed-in browser and click Autofill in the JCC Extension.")
+            else:
+                reasons.append("LinkedIn offsite apply (no public Greenhouse/Ashby/Lever match found): open in your signed-in browser to reach the company portal.")
+            return {
+                "ok": not is_closed,
+                "method": "linkedin_guest",
+                "ats": "LinkedIn Easy Apply" if easy else "LinkedIn",
+                "live": li.get("live"),
+                "closed_reason": li.get("closed_reason"),
+                "final_url": raw_url,
+                "jd": li.get("jd") or "",
+                "questions": [],
+                "questions_count": 0,
+                "has_resume_upload": False,
+                "has_cover_upload": False,
+                "needs_login": True,
+                "has_bot_gate": False,
+                "multi_step": True,
+                "can_autofill": not is_closed,
+                "fill_mode": "hand_fill" if is_closed else "needs_browser_probe",
+                "hand_fill_reasons": reasons,
+            }
+
     # Step 2: Safe public HTTP pre-connect + redirect & DOM inspection
     code, final_url, ctype, body, err = _http_request(
         raw_url,
@@ -917,7 +1188,7 @@ def probe_application_form(url, company=None, timeout=15):
         return {
             "ok": False,
             "method": "http_probe",
-            "ats": detect_ats_name(raw_url),
+            "ats": initial_ats,
             "live": None,
             "final_url": raw_url,
             "error": err,
@@ -929,8 +1200,18 @@ def probe_application_form(url, company=None, timeout=15):
         }
 
     html_text = body.decode("utf-8", "replace") if body else ""
-    ats = detect_ats_name(final_url, html_text) or detect_ats_name(raw_url)
+    ats = detect_ats_name(final_url, html_text) or initial_ats
     questions, iframes, forms_count = _parse_html_form_questions(html_text)
+    used_headless = False
+
+    # Step 2B: Headless Chromium DOM pre-crawler for JS-rendered direct career pages with 0 static form inputs
+    if code == 200 and not questions and ats not in ("LinkedIn", "Lensa", "Built In", "Dice") and not ACTIVE_BOT_GATE_RE.search(html_text[:25000]):
+        dom = probe_dom_with_chromium(final_url, timeout=min(timeout, 16))
+        if dom:
+            used_headless = True
+            html_text = dom
+            ats = detect_ats_name(final_url, html_text) or ats
+            questions, iframes, forms_count = _parse_html_form_questions(html_text)
 
     # Did redirect or embedded iframe land on a direct-API ATS (Greenhouse/Ashby/Lever/Workable/SmartRecruiters)?
     embed_urls = [final_url] + [urljoin(final_url, fr["src"]) for fr in iframes if fr.get("src")]
@@ -948,7 +1229,7 @@ def probe_application_form(url, company=None, timeout=15):
                 nqs = nested.get("questions") or []
                 return {
                     "ok": True,
-                    "method": "redirect_to_ats_api",
+                    "method": "headless_to_ats_api" if used_headless else "redirect_to_ats_api",
                     "ats": nested.get("ats"),
                     "live": True,
                     "final_url": nested.get("apply_url") or cand,
@@ -995,7 +1276,7 @@ def probe_application_form(url, company=None, timeout=15):
     )
     return {
         "ok": not is_closed and not has_bot_gate,
-        "method": "http_probe",
+        "method": "headless_dom_probe" if used_headless else "http_probe",
         "http_status": code,
         "ats": ats,
         "live": False if is_closed else (True if code == 200 and not has_bot_gate else None),
