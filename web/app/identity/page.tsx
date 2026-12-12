@@ -46,7 +46,7 @@ export default function Page() {
     const t0 = window.setTimeout(check, 0)
     const t1 = window.setTimeout(check, 600)
     window.addEventListener("njc-extension-ready", check)
-    window.postMessage({ type: "NJC_EXT_PING" }, "*")
+    window.postMessage({ type: "NJC_EXT_PING" }, window.location.origin)
     return () => {
       window.removeEventListener("njc-extension-ready", check)
       window.clearTimeout(t0)

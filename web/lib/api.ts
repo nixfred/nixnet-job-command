@@ -74,7 +74,7 @@ export function launchExtensionApply(opts: { ref: string; applyUrl: string; prep
     window.addEventListener("message", onMsg)
     window.postMessage(
       { type: "NJC_LAUNCH_APPLY", requestId, ref: opts.ref, applyUrl: opts.applyUrl, prepareFirst: Boolean(opts.prepareFirst) },
-      "*"
+      window.location.origin
     )
   })
 }

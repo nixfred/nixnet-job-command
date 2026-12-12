@@ -3,5 +3,5 @@
   "app_name": "NixNet Job Command",
   "vault": "Identity",
   "client_resume_root": "",
-  "version": "0.7.2"
+  "version": "0.7.3"
 }

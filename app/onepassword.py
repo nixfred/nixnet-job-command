@@ -25,7 +25,21 @@ from urllib.parse import urlparse
 
 
 SECRET_FIELD_TYPES = frozenset(("CONCEALED", "OTP", "SSHKEY", "CREDIT_CARD_NUMBER", "CREDIT_CARD_TYPE"))
-SECRET_LABEL_RE = re.compile(r"password|passphrase|secret|token|pin|ssn|social\s+security|api[_\s-]?key|totp|2fa|recovery", re.I)
+SECRET_LABEL_RE = re.compile(
+    r"password|passphrase|secret|token|\bpin\b|\bssn\b|social\s+security|api[_\s-]?key|\btotp\b|\b2fa\b|recovery",
+    re.I,
+)
+
+
+def is_secret_field(field):
+    """Return True if an identity field dict has a concealed/secret type or secret-looking label."""
+    if not isinstance(field, dict):
+        return False
+    ftype = str(field.get("type") or "").strip().upper()
+    if ftype in SECRET_FIELD_TYPES or str(field.get("purpose") or "").strip().upper() == "NOTES":
+        return True
+    label = str(field.get("label") or "").strip()
+    return bool(label and SECRET_LABEL_RE.search(label))
 
 # Map 1Password Identity built-in field ids & labels to JCC settings.identity labels.
 OP_FIELD_LABEL_MAP = {
@@ -161,6 +175,9 @@ def read_identity_fields(vault_name, item_ref=None):
             if (it.get("id") or "").lower() == want or (it.get("title") or "").lower() == want:
                 target = it
                 break
+        if not target:
+            avail = ", ".join(str(it.get("title") or it.get("id") or "?") for it in items[:5])
+            return None, "1Password Identity item %r not found in vault %r (available: %s)." % (item_ref, vault_name, avail)
     if not target:
         target = items[0]
 

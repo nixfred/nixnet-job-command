@@ -18,7 +18,7 @@ import sys
 import datetime
 from urllib.parse import urlparse
 
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 APP_NAME_DEFAULT = "NixNet Job Command"
 BRAND_DEFAULT = "nixfred"
 

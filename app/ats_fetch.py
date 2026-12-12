@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import html
 from html.parser import HTMLParser
+import http.client
 import ipaddress
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import urllib.error
 import urllib.request
@@ -85,9 +87,20 @@ def strip_html(raw):
 
 def _is_public_ip(ip_str):
     try:
-        ip = ipaddress.ip_address(ip_str)
+        ip = ipaddress.ip_address(str(ip_str).split("%", 1)[0])
     except ValueError:
         return False
+    # Unwrap IPv4-mapped (::ffff:100.64.x.x), 6to4, and Teredo IPv6 addresses so IPv4 rules
+    # (especially Tailscale CGNAT 100.64.0.0/10, which IPv6Address.is_private does NOT flag!) apply!
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_public_ip(str(ip.ipv4_mapped))
+        if ip.sixtofour is not None and not _is_public_ip(str(ip.sixtofour)):
+            return False
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if not _is_public_ip(str(server_ip)) or not _is_public_ip(str(client_ip)):
+                return False
     # Reject loopback, RFC1918, link-local, Carrier-Grade NAT (100.64.0.0/10 = Tailscale!), multicast, reserved.
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
         return False
@@ -98,56 +111,144 @@ def _is_public_ip(ip_str):
     return True
 
 
-def _validate_public_url(url, allowed_hosts=None):
-    """Verify URL is public http(s) and does not resolve to loopback, RFC1918, metadata, or tailnet IPs."""
+def _resolve_public_url(url, allowed_hosts=None):
+    """Resolve and verify a public http(s) URL, returning (ok, err, validated_sockaddrs)."""
     u = urlparse(str(url or "").strip())
     if u.scheme not in ("http", "https") or not u.hostname:
-        return False, "Only public http(s) URLs are allowed"
+        return False, "Only public http(s) URLs are allowed", []
     host = u.hostname.lower()
     if allowed_hosts is not None and host not in allowed_hosts:
-        return False, "Host %r is outside the allowed ATS API domains" % host
+        return False, "Host %r is outside the allowed ATS API domains" % host, []
     if host in ("localhost",) or host.endswith((".local", ".internal", ".ts.net")):
-        return False, "Local or tailnet host %r is not allowed" % host
+        return False, "Local or tailnet host %r is not allowed" % host, []
+    port = u.port or (443 if u.scheme == "https" else 80)
     try:
-        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as e:
-        return False, "DNS lookup failed for %s: %s" % (host, e)
+        return False, "DNS lookup failed for %s: %s" % (host, e), []
     if not infos:
-        return False, "DNS returned no addresses for %s" % host
+        return False, "DNS returned no addresses for %s" % host, []
+    validated = []
     for info in infos:
         addr = info[4][0]
         if not _is_public_ip(addr):
-            return False, "Blocked non-public address %s for %s" % (addr, host)
-    return True, None
+            return False, "Blocked non-public address %s for %s" % (addr, host), []
+        validated.append((info[0], info[1], info[2], info[4]))
+    return True, None, validated
+
+
+def _validate_public_url(url, allowed_hosts=None):
+    """Verify URL is public http(s) and does not resolve to loopback, RFC1918, metadata, or tailnet IPs."""
+    ok, err, _addrs = _resolve_public_url(url, allowed_hosts=allowed_hosts)
+    return ok, err
+
+
+def _connect_pinned(host, port, timeout, source_address, pinned_map, allowed_hosts=None):
+    """Open a TCP socket ONLY to pre-validated public IP(s), eliminating DNS-rebinding TOCTOU."""
+    key = (str(host).lower(), int(port))
+    addrs = pinned_map.get(key)
+    if not addrs:
+        ok, err, addrs = _resolve_public_url("https://%s:%d/" % (host, int(port)), allowed_hosts=allowed_hosts)
+        if not ok:
+            raise OSError("Blocked connection to %s: %s" % (host, err))
+        pinned_map[key] = addrs
+    last_err = None
+    for family, socktype, proto, sockaddr in addrs:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    raise last_err or OSError("Could not connect to validated public address for %s" % host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_map, allowed_hosts=None):
+        super().__init__()
+        self._pinned_map = pinned_map
+        self._allowed_hosts = allowed_hosts
+
+    def http_open(self, req):
+        pmap = self._pinned_map
+        ahosts = self._allowed_hosts
+
+        class _Conn(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = _connect_pinned(self.host, self.port, self.timeout, self.source_address, pmap, ahosts)
+
+        return self.do_open(_Conn, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_map, allowed_hosts=None, context=None):
+        super().__init__(context=context)
+        self._pinned_map = pinned_map
+        self._allowed_hosts = allowed_hosts
+        self._ssl_ctx = context or ssl.create_default_context()
+
+    def https_open(self, req):
+        pmap = self._pinned_map
+        ahosts = self._allowed_hosts
+        ctx = self._ssl_ctx
+
+        class _Conn(http.client.HTTPSConnection):
+            def connect(self):
+                raw_sock = _connect_pinned(self.host, self.port, self.timeout, self.source_address, pmap, ahosts)
+                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+
+        return self.do_open(_Conn, req, context=ctx)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allowed_hosts=None):
+    def __init__(self, pinned_map=None, allowed_hosts=None):
         super().__init__()
         self.allowed_hosts = allowed_hosts
+        self.pinned_map = pinned_map if pinned_map is not None else {}
         self.hops = []
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if len(self.hops) >= 8:
             raise urllib.error.URLError("Too many redirects")
         full = urljoin(req.full_url, newurl)
-        ok, err = _validate_public_url(full, allowed_hosts=self.allowed_hosts)
+        ok, err, addrs = _resolve_public_url(full, allowed_hosts=self.allowed_hosts)
         if not ok:
             raise urllib.error.URLError("Redirect blocked: " + str(err))
+        pu = urlparse(full)
+        if pu.hostname:
+            self.pinned_map[(pu.hostname.lower(), pu.port or (443 if pu.scheme == "https" else 80))] = addrs
         self.hops.append(full)
         return super().redirect_request(req, fp, code, msg, headers, full)
 
 
 def _http_request(url, method="GET", data=None, headers=None, timeout=15, allowed_hosts=None):
-    ok, err = _validate_public_url(url, allowed_hosts=allowed_hosts)
+    ok, err, addrs = _resolve_public_url(url, allowed_hosts=allowed_hosts)
     if not ok:
         return 0, url, "", b"", err
+    pu = urlparse(url)
+    pinned_map = {}
+    if pu.hostname:
+        pinned_map[(pu.hostname.lower(), pu.port or (443 if pu.scheme == "https" else 80))] = addrs
     hdrs = {"User-Agent": USER_AGENT}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
-    redir = _SafeRedirectHandler(allowed_hosts=allowed_hosts)
-    opener = urllib.request.build_opener(redir)
+    redir = _SafeRedirectHandler(pinned_map=pinned_map, allowed_hosts=allowed_hosts)
+    opener = urllib.request.build_opener(
+        _PinnedHTTPHandler(pinned_map, allowed_hosts=allowed_hosts),
+        _PinnedHTTPSHandler(pinned_map, allowed_hosts=allowed_hosts),
+        redir,
+    )
     try:
         with opener.open(req, timeout=timeout) as r:
             body = r.read(MAX_BODY_BYTES + 1)
@@ -1038,8 +1139,13 @@ def _find_headless_chromium():
 
 
 def probe_dom_with_chromium(url, timeout=16):
-    """Render a public JS-heavy job page in headless Chromium (--disable-gpu, CPU-only) to inspect rendered form controls & iframes."""
-    if os.environ.get("NJC_NO_HEADLESS_PROBE") == "1":
+    """Render a public JS-heavy job page in headless Chromium (--disable-gpu, CPU-only).
+
+    Disabled by default for SSRF defense-in-depth: headless Chromium resolves DNS and follows
+    JS/HTTP redirects independently of `_PinnedHTTPHandler`. Set `NJC_ENABLE_HEADLESS_PROBE=1`
+    only in an isolated network namespace if you explicitly want headless Chromium rendering.
+    """
+    if os.environ.get("NJC_ENABLE_HEADLESS_PROBE") != "1" or os.environ.get("NJC_NO_HEADLESS_PROBE") == "1":
         return None
     ok, _err = _validate_public_url(url)
     if not ok:

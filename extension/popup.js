@@ -73,7 +73,7 @@
     btnFill.disabled = true;
     tabStatus.className = "status";
     tabStatus.textContent = `Running Prepare + Autofill for ${ref}…`;
-    chrome.tabs.sendMessage(tab.id, { type: "RUN_AUTOFILL_NOW", ref, serverUrl: u, prepareIfMissing: true }, (resp) => {
+    chrome.tabs.sendMessage(tab.id, { type: "RUN_AUTOFILL_NOW", ref, serverUrl: u, tabUrl: tab.url || "", prepareIfMissing: true }, (resp) => {
       btnFill.disabled = false;
       if (chrome.runtime.lastError) {
         tabStatus.className = "status err";

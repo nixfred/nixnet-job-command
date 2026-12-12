@@ -1691,9 +1691,15 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
     if packet and packet.get("hand_fill_needed") and packet.get("hand_fill_reasons"):
         errors.extend(packet["hand_fill_reasons"])
 
+    blocked = bool(
+        (packet and packet.get("hand_fill_needed"))
+        or (crawl_res and crawl_res.get("fill_mode") == "hand_fill")
+    )
+
     return {
         "ref": ref,
         "ok": not (resume_res and (resume_res.get("pdf_error") or resume_res.get("cover_letter_pdf_error"))),
+        "blocked": blocked,
         "live": True if live_state is None else live_state,
         "live_checked": bool(crawl_res),
         "live_status": ("live" if live_state is True else "closed" if live_state is False else "unchecked"),
@@ -2639,6 +2645,13 @@ class H(BaseHTTPRequestHandler):
             r = record_fill_report(c, m.group(1), b, actor=actor)
             return self.send(200, r) if r else self.send(404, {"error": "not found"})
         if p == "/api/settings" and method in ("POST", "PATCH"):
+            if "identity" in b and isinstance(b["identity"], dict):
+                for f in b["identity"].get("fields") or []:
+                    if OP.is_secret_field(f):
+                        lab = str(f.get("label") or f.get("type") or "secret").strip()
+                        return self.send(400, {
+                            "error": "Refusing to store secret-looking identity field %r. Keep passwords, PINs, tokens, and SSNs in 1Password only." % lab
+                        })
             touched_user_md = False
             for k, v in b.items():
                 c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))

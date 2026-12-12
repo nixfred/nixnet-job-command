@@ -285,9 +285,15 @@
 
     const nLab = norm(lab);
     // 1. Pre-computed server field_plan (Greenhouse / Ashby / Lever / Workable)
+    // ALWAYS respect explicit server "do not fill" plans (human_consent, skip_voluntary, ask_human, upload)
+    // even when fp.value is empty, so we never fall through to guessing over a server safety decision!
+    const STOP_PLAN_ACTIONS = new Set(["human_consent", "skip_voluntary", "ask_human", "upload"]);
     for (const fp of packet.field_plan || []) {
-      if (nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase() && fp.value) return fp;
-      if (nLab && fp.label && norm(fp.label) === nLab && fp.value) return fp;
+      const hitName = nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase();
+      const hitLabel = nLab && fp.label && norm(fp.label) === nLab;
+      if ((hitName || hitLabel) && (fp.value || STOP_PLAN_ACTIONS.has(fp.action))) {
+        return fp;
+      }
     }
 
     // 2. Identity match (legal vs preferred already decided by server packet!)
@@ -336,7 +342,7 @@
     // 4. Job answers (including AI-drafted!) -> confirmed facts -> topic shortcuts -> clean answer library -> custom answers
     for (const a of packet.job_answers || []) {
       const aq = norm(a.q);
-      if (a.a && (aq === nLab || (nLab.length > 12 && aq && (aq.includes(nLab) || nLab.includes(aq))))) {
+      if (a.a && (aq === nLab || (nLab.length >= 12 && aq.length >= 12 && (aq.includes(nLab) || nLab.includes(aq))))) {
         return { action: "fill", value: a.a, source: a.ai_drafted ? "ai_draft" : "job_answer", needs_review: Boolean(a.needs_review), ai_drafted: Boolean(a.ai_drafted) };
       }
     }
@@ -951,6 +957,7 @@
         /^react-select-/.test(el.id || "");
 
       const plan = resolveFieldPlan(label, name, itype, packet);
+      if (plan.action === "upload") continue;
       if (plan.action === "skip_voluntary") {
         skipped.push({ label: label || name, reason: "skip_voluntary" });
         continue;
@@ -958,6 +965,15 @@
       if (plan.action === "human_consent") {
         highlightGate(el, "#f59e0b", "Human consent / compliance required");
         humanGates.push({ kind: "consent", label: label || name });
+        continue;
+      }
+      if (plan.action === "ask_human") {
+        if (required && !String(el.value || "").trim()) {
+          highlightGate(el, "#a78bfa", "Missing confirmed fact");
+          unmatchedRequired.push({ label: label || name, name, type: itype });
+        } else {
+          skipped.push({ label: label || name, reason: "ask_human_optional" });
+        }
         continue;
       }
       const cleanVal = sanitizeFieldValue(plan.value, label, name);
@@ -1007,6 +1023,7 @@
       const name = sel.getAttribute("name") || sel.id || "";
       const required = isFieldRequired(sel);
       const plan = resolveFieldPlan(label, name, "select", packet);
+      if (plan.action === "upload") continue;
       if (plan.action === "skip_voluntary") {
         skipped.push({ label: label || name, reason: "skip_voluntary" });
         continue;
@@ -1014,6 +1031,10 @@
       if (plan.action === "human_consent") {
         highlightGate(sel, "#f59e0b", "Human consent required");
         humanGates.push({ kind: "consent", label: label || name });
+        continue;
+      }
+      if (plan.action === "ask_human") {
+        if (required && !sel.value) unmatchedRequired.push({ label: label || name, name, type: "select" });
         continue;
       }
       if (!plan.value) {
@@ -1040,10 +1061,16 @@
       const name = btn.getAttribute("data-automation-id") || btn.id || "";
       const required = isFieldRequired(btn);
       const plan = resolveFieldPlan(label, name, "select", packet);
-      if (plan.action === "skip_voluntary") continue;
+      if (plan.action === "upload" || plan.action === "skip_voluntary") continue;
       if (plan.action === "human_consent") {
         highlightGate(btn, "#f59e0b", "Human consent required");
         humanGates.push({ kind: "consent", label: label || name });
+        continue;
+      }
+      if (plan.action === "ask_human") {
+        if (required && /select\s+one/i.test(btn.textContent || "")) {
+          unmatchedRequired.push({ label: label || name, name, type: "listbox" });
+        }
         continue;
       }
       if (!plan.value) {
@@ -1071,10 +1098,16 @@
         wrap?.querySelector("legend, .ashby-application-form-question-title, label")?.textContent || gname
       );
       const plan = resolveFieldPlan(qLabel, gname, "radio", packet);
-      if (plan.action === "skip_voluntary") continue;
+      if (plan.action === "upload" || plan.action === "skip_voluntary") continue;
       if (plan.action === "human_consent") {
         if (wrap) highlightGate(wrap, "#f59e0b", "Human consent required");
         humanGates.push({ kind: "consent", label: qLabel });
+        continue;
+      }
+      if (plan.action === "ask_human") {
+        if (radios.some(isFieldRequired) && !radios.some((r) => r.checked)) {
+          unmatchedRequired.push({ label: qLabel, name: gname, type: "radio" });
+        }
         continue;
       }
       if (!plan.value) {
@@ -1102,10 +1135,14 @@
       if (!(texts.includes("yes") && texts.includes("no"))) continue;
       const qLabel = cleanLabel(entry.querySelector(".ashby-application-form-question-title, label")?.textContent || "");
       const plan = resolveFieldPlan(qLabel, "", "boolean", packet);
-      if (plan.action === "skip_voluntary") continue;
+      if (plan.action === "upload" || plan.action === "skip_voluntary") continue;
       if (plan.action === "human_consent") {
         highlightGate(entry, "#f59e0b", "Human consent required");
         humanGates.push({ kind: "consent", label: qLabel });
+        continue;
+      }
+      if (plan.action === "ask_human") {
+        if (entry.querySelector('[class*="_required_"]')) unmatchedRequired.push({ label: qLabel, type: "boolean" });
         continue;
       }
       if (!plan.value) {
@@ -1208,9 +1245,64 @@
     return report;
   }
 
+  // Subframe safety guard: never write candidate PII into third-party chat/analytics/ad iframes.
+  const KNOWN_ATS_EMBED_DOMAINS = [
+    "greenhouse.io",
+    "ashbyhq.com",
+    "lever.co",
+    "workable.com",
+    "myworkdayjobs.com",
+    "icims.com",
+    "smartrecruiters.com",
+    "bamboohr.com",
+    "dover.com",
+    "recruitee.com",
+    "jobvite.com",
+    "breezy.hr",
+    "pinpointhq.com",
+    "applytojob.com",
+    "rippling.com",
+    "taleo.net",
+    "ultipro.com",
+    "paylocity.com",
+    "paycomonline.net",
+    "dayforcehcm.com",
+  ];
+
+  function registrableBase(host) {
+    const parts = String(host || "").toLowerCase().split(".").filter(Boolean);
+    if (parts.length <= 2) return parts.join(".");
+    const lastTwo = parts.slice(-2).join(".");
+    if (/^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+      return parts.slice(-3).join(".");
+    }
+    return lastTwo;
+  }
+
+  function isAllowedAutofillFrame(tabUrl) {
+    if (window === window.top) return true;
+    const frameHost = (window.location.hostname || "").toLowerCase();
+    if (!frameHost) return false;
+    if (KNOWN_ATS_EMBED_DOMAINS.some((d) => frameHost === d || frameHost.endsWith("." + d))) {
+      return true;
+    }
+    if (tabUrl) {
+      try {
+        const topHost = new URL(tabUrl).hostname.toLowerCase();
+        if (topHost && (frameHost === topHost || registrableBase(frameHost) === registrableBase(topHost))) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }
+
   // Listen for manual trigger from extension popup
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "RUN_AUTOFILL_NOW") {
+      if (!isAllowedAutofillFrame(msg.tabUrl || "")) {
+        return;
+      }
       runAutofill(msg.ref, msg.serverUrl, { prepareIfMissing: msg.prepareIfMissing !== false }).then((res) =>
         sendResponse({ ok: true, result: res })
       );
@@ -1238,6 +1330,7 @@
     });
     const resolved = res && res.ok ? res.resolved : null;
     if (!resolved || !resolved.ref) return;
+    if (!isAllowedAutofillFrame(resolved.tabUrl)) return;
     activeContext = { ref: resolved.ref, serverUrl: resolved.serverUrl };
     if (resolved.autoStart) {
       await sleep(900);

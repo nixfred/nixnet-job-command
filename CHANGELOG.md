@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.3 - 2026-12-12
+
+Security & reliability hardening from full cross-model code audit across the MV3 extension, SSRF fetcher, Identity settings, autofill matching, 1Password CLI, and cockpit launch flow.
+
+- **Extension Bridge & Service Worker Hardening (`extension/jcc-bridge.js`, `extension/background.js`, `web/lib/api.ts`)**:
+  - Removed the `document.title` substring heuristic and gated `jcc-bridge.js` message listeners strictly behind `data-njc-app="1"` / `meta[name="njc-app"]` with same-origin `postMessage`.
+  - Restricted `SET_SERVER_URL` origin changes to the extension popup (and required a verified `/api/health` response before persisting); restricted `LAUNCH_APPLY` to the popup or the already-saved JCC origin; validated `http(s):` on `applyUrl`; ignored `njc_server` in URL hashes; enforced exact `pendingApply.tabId` matching so another tab can never inherit a handoff.
+- **Extension Consent-Plan & Subframe Safety (`extension/content.js`, `extension/popup.js`)**:
+  - Preserved empty server `field_plan` stop actions (`human_consent`, `skip_voluntary`, `ask_human`, `upload`) in `resolveFieldPlan` so the extension never falls through to guessing over a server safety decision.
+  - Restricted subframe autofill strictly to known ATS embed domains or same-registrable-domain frames of the top tab (preventing candidate PII from ever touching third-party chat/analytics iframes).
+- **SSRF Defense-in-Depth (`app/ats_fetch.py`)**:
+  - Unwrapped IPv4-mapped IPv6 (`::ffff:100.64.x.x`), 6to4, and Teredo addresses in `_is_public_ip()` so Tailscale CGNAT and private ranges cannot bypass IPv6 checks.
+  - Added `_PinnedHTTPHandler` / `_PinnedHTTPSHandler` so `urllib` connects exclusively to pre-validated public IPs while preserving original `Host` headers and TLS SNI (closing DNS-rebinding TOCTOU).
+  - Made headless Chromium DOM probing strictly opt-in (`NJC_ENABLE_HEADLESS_PROBE=1`, default OFF) so untrusted live URLs are never handed to `--no-sandbox` Chromium by default.
+- **Secret Guard, Short-Answer Guard, 1Password Strictness & Blocker Stop (`app/server.py`, `app/user_md.py`, `app/onepassword.py`, `builder/onepassword_sync.py`, `app/autofill.py`, `web/components/tailored-resume.tsx`)**:
+  - Rejected secret-looking identity fields (`Password`, `PIN`, `SSN`, `Token`, `API key`, concealed types) with HTTP 400 on `POST/PATCH /api/settings` and filtered them defensively in `user_md.py` export.
+  - Required both live labels and stored `job_answers` questions to be at least 12 characters before allowing substring containment matching (preventing short answers like `"Visa"` from hijacking longer screening questions).
+  - Returned an explicit error when `read_identity_fields(..., item_ref=...)` does not match an item instead of silently falling back to `items[0]`, and aligned `builder/onepassword_sync.py`'s default `--vault` with `CFG.identity_vault`.
+  - Stopped **Prepare & Autofill** loudly when prep reports `hand_fill_needed` / `fill_mode: "hand_fill"` instead of auto-launching the extension onto a blocked role.
+
 ## 0.7.2 - 2026-12-11
 
 Automatic ATS board discovery for LinkedIn/aggregator roles, LinkedIn public guest JD/status extraction, and headless Chromium DOM pre-crawling.

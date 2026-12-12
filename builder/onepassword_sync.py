@@ -172,10 +172,15 @@ def cmd_check_login(base, ref, vault=None):
     print(json.dumps({"ref": ref, "company": company, "apply_url": url, "matching_logins": matches[:10]}, indent=2))
 
 
+def default_vault():
+    return CFG_MOD.Config().identity_vault
+
+
 def main():
+    dv = default_vault()
     p = argparse.ArgumentParser(description="Sync non-secret Identity fields between 1Password and NixNet Job Command on any Tailscale machine.")
     p.add_argument("--url", default=default_server_url(), help="JCC server URL (default: NJC_URL / config public_url / localhost)")
-    p.add_argument("--vault", default="Job Hunter", help="1Password vault name (default: Job Hunter)")
+    p.add_argument("--vault", default=dv, help="1Password vault name (default from config: %s)" % dv)
     sub = p.add_subparsers(dest="cmd")
 
     sp_pull = sub.add_parser("pull", help="Pull Identity fields from 1Password -> JCC (default)")

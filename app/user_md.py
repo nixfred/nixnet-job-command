@@ -17,6 +17,7 @@ import re
 import tempfile
 
 import markdown as MD
+import onepassword as OP
 import profile_rules as PR
 
 
@@ -99,7 +100,7 @@ def _extract_identity_map(profile, identity_setting):
             "github": "github",
         }
         for f in ident.get("fields") or []:
-            if not isinstance(f, dict):
+            if not isinstance(f, dict) or OP.is_secret_field(f):
                 continue
             lab = str(f.get("label") or "").strip()
             val = str(f.get("value") or "").strip()

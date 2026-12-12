@@ -25,6 +25,7 @@ import ats_fetch as ATS  # noqa: E402
 import autofill as AF  # noqa: E402
 import config  # noqa: E402
 import custom_answers as CA  # noqa: E402
+import onepassword as OP  # noqa: E402
 import resume as RES  # noqa: E402
 import server  # noqa: E402
 import user_md as UMD  # noqa: E402
@@ -710,6 +711,76 @@ class AutomationApiTests(unittest.TestCase):
         finally:
             server.CFG.llm.clear()
             server.CFG.llm.update(orig_llm)
+
+    def test_v073_grok_audit_security_and_correctness_regressions(self):
+        # 1. SSRF: IPv4-mapped IPv6 Tailscale CGNAT & loopback must be blocked; headless probe disabled by default
+        for bad_ip in ("::ffff:100.64.0.42", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "2002:6440:0001::1", "100.100.100.100"):
+            self.assertFalse(ATS._is_public_ip(bad_ip), f"Expected SSRF block for {bad_ip}")
+        self.assertTrue(ATS._is_public_ip("1.1.1.1"))
+        ok_mapped, err_mapped = ATS._validate_public_url("http://[::ffff:100.64.0.42]:8742/api/health")
+        self.assertFalse(ok_mapped)
+        self.assertTrue(err_mapped)
+        # Headless Chromium probe must be OFF unless NJC_ENABLE_HEADLESS_PROBE=1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NJC_ENABLE_HEADLESS_PROBE", None)
+            with mock.patch.object(ATS, "_find_headless_chromium", return_value="/usr/bin/chromium") as find_mock:
+                self.assertIsNone(ATS.probe_dom_with_chromium("https://example.com/careers"))
+                find_mock.assert_not_called()
+
+        # 2. Short stored job_answers (e.g. "Visa") must NOT hijack longer questions via substring containment
+        job = {
+            "ref": "J-910",
+            "company": "Acme Cloud",
+            "role": "Solutions Engineer",
+            "ats": "Greenhouse",
+            "apply_url": "https://boards.greenhouse.io/acme/jobs/1",
+            "answers": [{"q": "Visa", "a": "Yes"}],
+            "questions": [
+                {"label": "Will you now or in the future require immigration visa sponsorship?", "name": "q_spon", "type": "input_text", "required": True},
+            ],
+        }
+        pkt = AF.build_packet(
+            job,
+            profile={"display_name": "Alex Rivera"},
+            facts=[{"q": "Will you require visa sponsorship now or in the future?", "a": "No"}],
+            identity_setting={"fields": []},
+        )
+        q_plan = {f["name"]: f for f in pkt["field_plan"]}["q_spon"]
+        self.assertEqual(q_plan["value"], "No")
+        self.assertTrue(q_plan["source"].startswith("fact:"), q_plan)
+
+        # 3. 1Password read_identity_fields must fail loudly on unmatched item_ref instead of falling back to items[0]
+        fake_items = [{"id": "id-1", "title": "Alex Rivera", "category": "IDENTITY", "vault": "Identity"}]
+        with mock.patch.object(OP, "list_vault_identities", return_value=(fake_items, None)):
+            res_op, err_op = OP.read_identity_fields("Identity", item_ref="NonExistent Item")
+        self.assertIsNone(res_op)
+        self.assertIn("not found", (err_op or "").lower())
+
+        # 4. /api/settings rejects secret-looking identity fields with 400 and user_md export defensively strips them
+        self.assertTrue(OP.is_secret_field({"label": "Portal password", "value": "x"}))
+        self.assertTrue(OP.is_secret_field({"label": "Card PIN", "value": "1234"}))
+        self.assertTrue(OP.is_secret_field({"label": "SSN", "value": "000-00-0000"}))
+        self.assertFalse(OP.is_secret_field({"label": "Shipping address", "value": "123 Main St"}))
+        code, bad_set = self.req("POST", "/api/settings", {
+            "identity": {
+                "fields": [
+                    {"label": "Email", "value": "alex@example.com"},
+                    {"label": "Portal password", "value": "super-secret"},
+                ]
+            }
+        })
+        self.assertEqual(code, 400)
+        self.assertIn("secret", (bad_set.get("error") or "").lower())
+
+        # Defensive user_md export filter even if a secret field were passed directly
+        md_out = UMD.export_user_md(
+            profile={"display_name": "Alex Rivera"},
+            rules=[],
+            facts=[],
+            identity={"fields": [{"label": "Email", "value": "alex@example.com"}, {"label": "Portal password", "value": "do-not-export"}]},
+        )
+        self.assertNotIn("do-not-export", md_out)
+        self.assertNotIn("Portal password", md_out)
 
 
 if __name__ == "__main__":

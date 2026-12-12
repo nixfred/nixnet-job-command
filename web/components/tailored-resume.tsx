@@ -41,7 +41,7 @@ export function TailoredResumeCard({
     const check = () => setExtReady(hasAutofillExtension())
     check()
     window.addEventListener("njc-extension-ready", check)
-    window.postMessage({ type: "NJC_EXT_PING" }, "*")
+    window.postMessage({ type: "NJC_EXT_PING" }, window.location.origin)
     const t = window.setTimeout(check, 600)
     return () => {
       window.removeEventListener("njc-extension-ready", check)
@@ -161,6 +161,7 @@ export function TailoredResumeCard({
     try {
       const r = await api<{
         ok?: boolean
+        blocked?: boolean
         live?: boolean
         live_status?: string
         errors?: string[]
@@ -202,6 +203,12 @@ export function TailoredResumeCard({
         const cl = r.resume?.cover_letter?.pdf_file ? " + Cover PDF" : ""
         const aiN = r.ai_answers?.count ? ` + ${r.ai_answers.count} AI answers` : ""
         toast(`Prepared ${job.ref}${qn} · ${r.resume?.pdf_file || "CV"}${cl}${aiN}`)
+        return
+      }
+
+      if (r.blocked || r.packet?.hand_fill_needed || r.crawl?.fill_mode === "hand_fill") {
+        const why = r.packet?.hand_fill_reasons?.[0] || r.crawl?.hand_fill_reasons?.[0] || errs[0] || "Manual hand-fill required"
+        toast.error(`STOPPED — Hand-fill blocker: ${why}. Review the banner or use Open manually.`)
         return
       }
 

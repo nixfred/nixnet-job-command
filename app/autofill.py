@@ -293,7 +293,7 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
         if not isinstance(a, dict) or not (a.get("a") or "").strip():
             continue
         aq = _norm(a.get("q"))
-        if aq == q_norm or (len(q_norm) > 12 and aq and (q_norm in aq or aq in q_norm)):
+        if aq == q_norm or (len(q_norm) >= 12 and len(aq) >= 12 and (q_norm in aq or aq in q_norm)):
             src_tag = "ai_draft" if a.get("ai_drafted") else "job_answer"
             return str(a["a"]).strip(), src_tag, bool(a.get("needs_review"))
     # Flexible "Why <Company> / Why this role?" match against AI-drafted job answers
