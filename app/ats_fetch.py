@@ -602,7 +602,7 @@ class _HtmlFormInspector(HTMLParser):
             self._cur_heading_buf = []
         elif t == "input":
             itype = (ad.get("type") or "text").lower()
-            if itype in ("hidden", "submit", "button", "reset", "image"):
+            if itype in ("hidden", "submit", "button", "reset", "image", "password", "search"):
                 return
             ftype = "input_file" if itype == "file" else ("boolean" if itype in ("checkbox", "radio") else "input_text")
             name = ad.get("name") or ad.get("id") or ""
@@ -1176,6 +1176,22 @@ def probe_application_form(url, company=None, role=None, location="", timeout=15
                 "fill_mode": "hand_fill" if is_closed else "needs_browser_probe",
                 "hand_fill_reasons": reasons,
             }
+        # Never fall through to scrape LinkedIn's unauthenticated sign-in modal / search bar on 429 or guest failure
+        return {
+            "ok": True,
+            "method": "linkedin_needs_browser",
+            "ats": "LinkedIn",
+            "live": None,
+            "final_url": raw_url,
+            "questions": [],
+            "questions_count": 0,
+            "needs_login": True,
+            "has_bot_gate": bool(li and li.get("http_status") == 429),
+            "multi_step": True,
+            "can_autofill": True,
+            "fill_mode": "needs_browser_probe",
+            "hand_fill_reasons": ["LinkedIn requires your signed-in browser session (use the JCC Extension on the LinkedIn tab)."],
+        }
 
     # Step 2: Safe public HTTP pre-connect + redirect & DOM inspection
     code, final_url, ctype, body, err = _http_request(
