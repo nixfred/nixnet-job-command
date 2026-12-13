@@ -495,7 +495,6 @@ def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_pr
     if tailored_projects:
         lines += ["## Projects", ""]
         for p in tailored_projects:
-            url_part = (" | %s" % p["url"]) if p.get("url") else ""
             lines.append("- **%s.** %s%s" % (p["name"], _clean_prose(p["text"]), (" (%s)" % p["url"] if p.get("url") else "")))
         lines.append("")
 

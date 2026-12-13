@@ -23,7 +23,6 @@ sys.path.insert(0, str(REPO / "app"))
 import ai_answers as AIA  # noqa: E402
 import ats_fetch as ATS  # noqa: E402
 import autofill as AF  # noqa: E402
-import config  # noqa: E402
 import custom_answers as CA  # noqa: E402
 import onepassword as OP  # noqa: E402
 import resume as RES  # noqa: E402
@@ -548,7 +547,8 @@ class AutomationApiTests(unittest.TestCase):
             seen_paths.append(p)
             return {"ok": True, "path": p, "file": os.path.basename(p), "engine": "Finder", "label": "Show in Finder"}
 
-        with mock.patch.object(RES, "reveal_in_file_manager", side_effect=fake_reveal):
+        with mock.patch.object(server, "_has_local_desktop", return_value=True), \
+                mock.patch.object(RES, "reveal_in_file_manager", side_effect=fake_reveal):
             code, rev_tailor = self.req("POST", "/api/jobs/J-001/resume/tailor", {"cover_letter": True, "render_pdf": False, "reveal": True})
             self.assertEqual(code, 200)
             self.assertTrue(rev_tailor["revealed"]["ok"])
@@ -565,9 +565,29 @@ class AutomationApiTests(unittest.TestCase):
             self.assertTrue(rev_cl["ok"])
             self.assertIn("CoverLetter", seen_paths[2])
 
-        # Reveal on an untailored job returns 404
-        code, _ = self.req("POST", "/api/jobs/J-002/resume/reveal", {})
-        self.assertEqual(code, 404)
+            # Reveal on an untailored job returns 404 on a desktop host
+            code, _ = self.req("POST", "/api/jobs/J-002/resume/reveal", {})
+            self.assertEqual(code, 404)
+
+        # On a headless Linux host (no DISPLAY/WAYLAND_DISPLAY), reveal is safely skipped
+        with mock.patch.object(server, "_has_local_desktop", return_value=False), \
+                mock.patch.object(RES, "reveal_in_file_manager", side_effect=fake_reveal):
+            code, headless_res = self.req("GET", "/api/jobs/J-001/resume")
+            self.assertEqual(code, 200)
+            self.assertFalse(headless_res["can_reveal"])
+
+            code, headless_tailor = self.req("POST", "/api/jobs/J-001/resume/tailor", {"cover_letter": True, "render_pdf": False, "reveal": True})
+            self.assertEqual(code, 200)
+            self.assertFalse(headless_tailor["can_reveal"])
+            self.assertNotIn("revealed", headless_tailor)
+            self.assertEqual(len(seen_paths), 3)
+
+            code, headless_rev = self.req("POST", "/api/jobs/J-001/resume/reveal", {})
+            self.assertEqual(code, 200)
+            self.assertFalse(headless_rev["ok"])
+            self.assertTrue(headless_rev["skipped"])
+            self.assertTrue(headless_rev["remote"])
+            self.assertEqual(len(seen_paths), 3)
 
     def test_new_skills_listed(self):
         code, sk = self.req("GET", "/api/skills")
@@ -781,6 +801,11 @@ class AutomationApiTests(unittest.TestCase):
         )
         self.assertNotIn("do-not-export", md_out)
         self.assertNotIn("Portal password", md_out)
+
+        # 5. LLM endpoint must reject non-http(s) schemes (prevents urllib file:// reads)
+        for bad_url in ("file:///etc/passwd", "ftp://example.com/v1", "http://"):
+            with self.assertRaises(ValueError):
+                AIA._call_openai_compat(bad_url, "test-model", "sys", "usr")
 
 
 if __name__ == "__main__":

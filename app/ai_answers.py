@@ -16,6 +16,7 @@ Safety boundaries:
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import custom_answers as CA
@@ -137,7 +138,10 @@ def _polish_answer(text, website_url=""):
 
 
 def _call_openai_compat(llm_url, model, system_prompt, user_prompt, api_key="", effort="none", timeout=45, max_tokens=2000):
-    endpoint = llm_url.rstrip("/")
+    endpoint = str(llm_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("LLM endpoint must be an http:// or https:// URL")
     if not endpoint.endswith("/chat/completions"):
         endpoint = endpoint + "/chat/completions"
     payload = {
