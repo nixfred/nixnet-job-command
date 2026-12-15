@@ -182,7 +182,7 @@ def export_user_md(profile=None, rules=None, facts=None, identity=None, fit=None
         a = _cell(f.get("a"))
         c = _cell(f.get("confirmed"))
         n = _cell(f.get("note"))
-        if q and a:
+        if q and a and not OP.is_secret_label(q) and not OP.is_secret_value(a):
             lines.append("| %s | %s | %s | %s |" % (q, a, c, n))
     lines.append("")
 
@@ -262,7 +262,7 @@ def parse_user_md(text):
         conf = cols[2].strip() if len(cols) > 2 else ""
         note = cols[3].strip() if len(cols) > 3 else ""
         cleaned = PR.clean_fact({"q": q, "a": a, "confirmed": conf, "note": note}, source="user.md")
-        if cleaned:
+        if cleaned and not OP.is_secret_label(cleaned.get("q")) and not OP.is_secret_value(cleaned.get("a")):
             cleaned.pop("source", None)
             facts.append(cleaned)
 

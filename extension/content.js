@@ -22,7 +22,13 @@
   const RESUME_RE = /\b(resume|cv|curriculum\s+vitae)\b/i;
   const COVER_RE = /\bcover\s+letter\b/i;
   const OTHER_UPLOAD_RE = /\b(transcript|portfolio|work\s+sample|writing\s+sample|photo|headshot|certificate|reference|additional\s+doc)\b/i;
+  const SECRET_LABEL_RE = /password|passphrase|secret|token|\bpin\b|\bssn\b|social\s+security|api[_\s-]?key|\btotp\b|\b2fa\b|recovery/i;
   const LABEL_CLEAN_RE = /(?:\s*\*+\s*|\s*\((?:required|optional)\)\s*|\s*\[(?:required|optional)\]\s*)+$/i;
+
+  // Feature 2.1: Bounded multi-step wizard walker allowlist/denylist (NEVER clicks Submit/Apply/Send/Consent/Login!)
+  const MAX_WIZARD_STEPS = 6;
+  const NEXT_STEP_ALLOW_RE = /^(next|continue|save\s+and\s+continue|save\s*&\s*continue|proceed|review|review\s+application|next\s+step|continue\s+to\s+next\s+step)(\s*[>→▸])?$/i;
+  const NEVER_CLICK_DENY_RE = /\b(submit|apply|send|complete|confirm|finish|accept|agree|acknowledge|consent|authorize|certify|withdraw|decline|reject|sign\s+in|log\s+in|create\s+account|register)\b|place\s+application/i;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -140,7 +146,12 @@
       const l = wrap.querySelector(
         'label, .ashby-application-form-question-title, .application-label, legend, [data-automation-id*="label"], h4, .label'
       );
-      if (l && l !== el && l.innerText.trim()) return cleanLabel(l.innerText);
+      if (l && l !== el) {
+        const clone = l.cloneNode(true);
+        clone.querySelectorAll("input, select, textarea, button").forEach((n) => n.remove());
+        const txt = (clone.textContent || "").trim();
+        if (txt) return cleanLabel(txt);
+      }
     }
     // Workday data-automation-id fallback (e.g. formField-legalName--firstName -> first name)
     const autoId = el.getAttribute("data-automation-id") || wrap?.getAttribute("data-automation-id") || "";
@@ -187,11 +198,18 @@
     if (/no longer accepting applications|this (job|position) (is|has) (expired|closed)|position has been filled/i.test(text)) {
       blockers.push({ kind: "closed", detail: "Posting indicates it is closed or no longer accepting applications." });
     }
-    // Login wall: only flag when a password input is visible AND there's no resume/application form yet!
+    // Login wall: visible password input OR email-first sign-in gate (no file upload or application name fields)
     const hasPasswordInput = queryAllDeep(root, 'input[type="password"]').some(isVisible);
     const hasFileInput = queryAllDeep(root, 'input[type="file"]').length > 0;
     const hasEmailNameForm = queryAllDeep(root, 'input[name*="first"], input[id*="first_name"], input[name="_systemfield_name"]').length > 0;
-    if (hasPasswordInput && !hasFileInput && !hasEmailNameForm) {
+    const visibleTextInputs = queryAllDeep(root, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])').filter(isVisible);
+    const looksEmailFirstLogin =
+      !hasFileInput &&
+      !hasEmailNameForm &&
+      visibleTextInputs.length > 0 &&
+      visibleTextInputs.length <= 2 &&
+      /\b(sign\s+in|log\s+in|create\s+(?:an?\s+)?account|returning\s+candidate|enter\s+your\s+email\s+to\s+(?:sign\s+in|continue)|workday\s+account)\b/i.test(text);
+    if ((hasPasswordInput && !hasFileInput && !hasEmailNameForm) || looksEmailFirstLogin) {
       blockers.push({
         kind: "login",
         detail: "Portal sign-in screen detected. Use 1Password to sign in, then click 'Autofill This Page'.",
@@ -273,21 +291,22 @@
     return /\bwhy\b|explain|describe|tell\s+us|walk\s+through|share\s+a|what\s+was|how\s+did\s+you|what\s+(excites|interests)|project|challenge|tech\s+stack|interacted|clients?|customers?|propose\s+solutions?|experience\s+with|built|shipped|proud|additional\s+info|anything\s+else|motivation|technical\s+talk|recording|demo/i.test(lab);
   }
 
-  function resolveFieldPlan(label, name, ftype, packet) {
+  function resolveFieldPlan(label, name, ftype, packet, optionTexts = []) {
     const lab = cleanLabel(label);
     const nm = String(name || "").trim();
-    if (VOLUNTARY_EEO_RE.test(lab) || VOLUNTARY_EEO_RE.test(nm)) {
+    const optBlob = Array.isArray(optionTexts) && optionTexts.length ? optionTexts.join(" ") : "";
+    if (VOLUNTARY_EEO_RE.test(lab) || VOLUNTARY_EEO_RE.test(nm) || (optBlob && VOLUNTARY_EEO_RE.test(optBlob))) {
       return { action: "skip_voluntary", value: "", source: "policy:voluntary_eeo" };
     }
-    if (CONSENT_RE.test(lab) || CONSENT_RE.test(nm)) {
+    if (CONSENT_RE.test(lab) || CONSENT_RE.test(nm) || (optBlob && CONSENT_RE.test(optBlob))) {
       return { action: "human_consent", value: "", source: "policy:human_consent" };
     }
 
     const nLab = norm(lab);
     // 1. Pre-computed server field_plan (Greenhouse / Ashby / Lever / Workable)
-    // ALWAYS respect explicit server "do not fill" plans (human_consent, skip_voluntary, ask_human, upload)
+    // ALWAYS respect explicit server "do not fill" plans (human_consent, skip_voluntary, ask_human, skip_optional, upload, review_ai_draft)
     // even when fp.value is empty, so we never fall through to guessing over a server safety decision!
-    const STOP_PLAN_ACTIONS = new Set(["human_consent", "skip_voluntary", "ask_human", "upload"]);
+    const STOP_PLAN_ACTIONS = new Set(["human_consent", "skip_voluntary", "ask_human", "skip_optional", "upload", "review_ai_draft"]);
     for (const fp of packet.field_plan || []) {
       const hitName = nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase();
       const hitLabel = nLab && fp.label && norm(fp.label) === nLab;
@@ -329,7 +348,7 @@
       ];
       for (const [rx, key] of idChecks) {
         if ((rx.test(labLow) || rx.test(nmLow)) && id[key]) {
-          return { action: "fill", value: id[key], source: "identity:" + key };
+          return { action: "fill", value: id[key], source: "identity:" + key, match_kind: "identity" };
         }
       }
     }
@@ -339,27 +358,64 @@
       return { action: "fill", value: packet.cover_letter.text, source: "cover_letter_text" };
     }
 
-    // 4. Job answers (including AI-drafted!) -> confirmed facts -> topic shortcuts -> clean answer library -> custom answers
+    // 4. Job answers (with accept-then-fill gate on flagged unapproved AI drafts!)
+    function packJobAnswer(a, isSub) {
+      if (a.ai_drafted && a.needs_review && !a.approved) {
+        return {
+          action: "review_ai_draft",
+          value: "",
+          draft_value: a.a,
+          source: "ai_draft",
+          needs_review: true,
+          ai_drafted: true,
+          grounding_issues: Array.isArray(a.grounding_issues) ? a.grounding_issues : (a.review_note ? [a.review_note] : []),
+        };
+      }
+      return {
+        action: "fill",
+        value: a.a,
+        source: a.ai_drafted ? "ai_draft" : "job_answer",
+        needs_review: Boolean(a.needs_review),
+        ai_drafted: Boolean(a.ai_drafted),
+        match_kind: isSub ? "substring" : "exact",
+      };
+    }
     for (const a of packet.job_answers || []) {
       const aq = norm(a.q);
-      if (a.a && (aq === nLab || (nLab.length >= 12 && aq.length >= 12 && (aq.includes(nLab) || nLab.includes(aq))))) {
-        return { action: "fill", value: a.a, source: a.ai_drafted ? "ai_draft" : "job_answer", needs_review: Boolean(a.needs_review), ai_drafted: Boolean(a.ai_drafted) };
+      if (!a.a || !aq) continue;
+      if (aq === nLab) return packJobAnswer(a, false);
+      if (nLab.length >= 12 && aq.length >= 12 && (aq.includes(nLab) || nLab.includes(aq))) {
+        return packJobAnswer(a, true);
       }
     }
     if (/why\s+.*(work\s+(here|at|with|for)|interested\s+in|join|this\s+(company|role)|us\b)/i.test(labLow)) {
       const whyAns = (packet.job_answers || []).find((a) => a.a && /why\s+.*(work|join|interested|company|us\b)/i.test(a.q || ""));
-      if (whyAns) {
-        return { action: "fill", value: whyAns.a, source: whyAns.ai_drafted ? "ai_draft" : "job_answer", needs_review: Boolean(whyAns.needs_review), ai_drafted: Boolean(whyAns.ai_drafted) };
-      }
-    }
-    for (const f of packet.facts || []) {
-      if (f.a && norm(f.q) === nLab) return { action: "fill", value: f.a, source: "fact:" + f.q };
+      if (whyAns) return packJobAnswer(whyAns, false);
     }
 
+    // 4B. Learned verified label mappings from past clean fills (never consent/EEO/secret)
+    if (packet.learned_map && nLab && !SECRET_LABEL_RE.test(lab)) {
+      const rec = packet.learned_map[nLab];
+      if (rec && rec.target_type === "identity" && rec.target_key && id[rec.target_key]) {
+        return { action: "fill", value: id[rec.target_key], source: "learned:identity:" + rec.target_key, match_kind: "learned" };
+      }
+      if (rec && rec.target_type === "fact" && rec.target_key) {
+        const wantKey = norm(rec.target_key);
+        const hitF = (packet.facts || []).find((f) => f.a && (f.q === rec.target_key || (wantKey && norm(f.q) === wantKey)));
+        if (hitF) return { action: "fill", value: hitF.a, source: "learned:fact:" + hitF.q, match_kind: "learned" };
+      }
+    }
+
+    for (const f of packet.facts || []) {
+      if (f.a && norm(f.q) === nLab) return { action: "fill", value: f.a, source: "fact:" + f.q, match_kind: "exact" };
+    }
+
+    // CRITICAL ORDER: "without sponsorship" -> authorized to work, then check sponsorship BEFORE work-auth!
     const topics = [
       [/currently\s+in\s+full-?time\s+education|currently\s+enrolled|\bstudent\b/i, "full-time education"],
+      [/without\s+(?:the\s+need\s+for\s+)?(?:visa\s+|work\s+|immigration\s+)?sponsorship/i, "authorized to work"],
+      [/(visa|immigration|work)\s+(?:authorization\s+)?sponsor|need\s+.*sponsorship|require\s+.*sponsorship|\bsponsorship\b/i, "sponsorship"],
       [/authori[sz]ed\s+to\s+work|eligib\w*\s+to\s+work|legally\s+eligib|work\s+authorization|right\s+to\s+work/i, "authorized to work"],
-      [/(visa|immigration|work)\s+sponsor|need\s+.*sponsorship|require\s+.*sponsorship|\bsponsorship\b/i, "sponsorship"],
       [/over\s+(the\s+age\s+of\s+)?18|at\s+least\s+18/i, "over the age of 18"],
       [/notice\s+period/i, "notice period"],
       [/when\s+can\s+you\s+start|start\s+date|earliest\s+start|available\s+to\s+start/i, "when can you start"],
@@ -367,17 +423,17 @@
       [/\btravel\b/i, "willing to travel"],
       [/salary|compensation|pay\s+expect|desired\s+pay|desired\s+salary/i, "salary expectations"],
       [/accommodat/i, "accommodations"],
-      [/years?\s+of\s+.*experience/i, "years of relevant experience"],
+      [/\byears?\s+of\s+(?:total\s+|overall\s+|relevant\s+|professional\s+|work\s+|industry\s+)?experience\b/i, "years of relevant experience"],
       [/\beducation\b|\bdegree\b|\buniversity\b|\bschool\b/i, "education"],
       [/how\s+did\s+you\s+hear|where\s+did\s+you\s+(hear|find)/i, "how did you hear"],
     ];
     for (const [rx, target] of topics) {
       if (rx.test(labLow)) {
         const hitF = (packet.facts || []).find((f) => f.a && norm(f.q).includes(target));
-        if (hitF) return { action: "fill", value: hitF.a, source: "fact:" + hitF.q };
+        if (hitF) return { action: "fill", value: hitF.a, source: "fact:" + hitF.q, match_kind: "topic" };
         const hitL = (packet.answers_lib || []).find((a) => a.answer && norm(a.question).includes(target));
-        if (hitL) return { action: "fill", value: hitL.answer, source: "answer_library:" + (hitL.id || hitL.question) };
-        if (target === "how did you hear") return { action: "fill", value: "LinkedIn", source: "default:source" };
+        if (hitL) return { action: "fill", value: hitL.answer, source: "answer_library:" + (hitL.id || hitL.question), match_kind: "topic" };
+        if (target === "how did you hear") return { action: "fill", value: "LinkedIn", source: "default:source", match_kind: "default" };
         if (target === "full-time education") return { action: "unmatched", value: "", source: "none" };
       }
     }
@@ -388,8 +444,8 @@
     for (const f of packet.facts || []) {
       const fq = norm(f.q);
       if (!fq || !f.a) continue;
-      if (fq.length >= 12 && (fq.includes(nLab) || nLab.includes(fq))) {
-        return { action: "fill", value: f.a, source: "fact:" + f.q };
+      if (fq.length >= 12 && nLab.length >= 12 && (fq.includes(nLab) || nLab.includes(fq))) {
+        return { action: "fill", value: f.a, source: "fact:" + f.q, match_kind: "substring" };
       }
       const fw = new Set(fq.split(" ").filter((w) => w.length > 2));
       let inter = 0;
@@ -398,16 +454,16 @@
       const jac = inter / union;
       const rec = inter / (fw.size || 1);
       if (inter >= 2 && jac >= 0.45 && rec >= 0.65 && (!best || jac > best.jac)) {
-        best = { jac, value: f.a, source: "fact:" + f.q };
+        best = { jac, value: f.a, source: "fact:" + f.q, match_kind: "fuzzy" };
       }
     }
-    if (best) return { action: "fill", value: best.value, source: best.source };
+    if (best) return { action: "fill", value: best.value, source: best.source, match_kind: best.match_kind };
 
     // Clean answer library direct match
     for (const a of packet.answers_lib || []) {
       const aq = norm(a.question);
-      if (aq && a.answer && (aq === nLab || (aq.length > 12 && (aq.includes(nLab) || nLab.includes(aq))))) {
-        return { action: "fill", value: a.answer, source: "answer_library:" + (a.id || a.question) };
+      if (aq && a.answer && (aq === nLab || (aq.length >= 12 && nLab.length >= 12 && (aq.includes(nLab) || nLab.includes(aq))))) {
+        return { action: "fill", value: a.answer, source: "answer_library:" + (a.id || a.question), match_kind: aq === nLab ? "exact" : "substring" };
       }
     }
 
@@ -416,8 +472,8 @@
     const byId = Object.fromEntries(ca.map((x) => [x.id, x]));
     for (const item of ca) {
       const iq = norm(item.q);
-      if (iq && item.a && (iq === nLab || (nLab.length > 14 && (iq.includes(nLab) || nLab.includes(iq))))) {
-        return { action: "fill", value: item.a, source: "custom_answer:" + (item.id || "matched"), needs_review: Boolean(item.needs_review) };
+      if (iq && item.a && (iq === nLab || (nLab.length >= 14 && iq.length >= 12 && (iq.includes(nLab) || nLab.includes(iq))))) {
+        return { action: "fill", value: item.a, source: "custom_answer:" + (item.id || "matched"), needs_review: Boolean(item.needs_review), match_kind: iq === nLab ? "exact" : "substring" };
       }
     }
     if (/why\s+.*(work\s+(here|at|with|for)|interested|join|this\s+(company|role)|role\b)/i.test(labLow)) {
@@ -538,8 +594,9 @@
     await sleep(220);
 
     // First pass: pick directly from open menu BEFORE typing (avoids filtering bugs on Yes/No dropdowns!)
+    // Store index as `idx` (NEVER `value: String(idx)`) so numeric answers ("0", "2") never match array indices!
     let optEls = findVisibleOptions();
-    let opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: String(idx), el }));
+    let opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: "", idx, el }));
     let hit = matchOption(targetValue, opts);
     if (hit && hit.el) {
       return await clickOption(hit.el, hit.label);
@@ -557,7 +614,7 @@
     await sleep(360);
 
     optEls = findVisibleOptions();
-    opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: String(idx), el }));
+    opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: "", idx, el }));
     hit = matchOption(targetValue, opts);
     if (hit && hit.el) {
       return await clickOption(hit.el, hit.label);
@@ -571,7 +628,7 @@
     btn.click();
     await sleep(300);
     const optEls = queryAllDeep(document, 'ul[role="listbox"] [role="option"], [data-automation-id="promptOption"], [role="listbox"] li').filter(isVisible);
-    const opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: String(idx), el }));
+    const opts = optEls.map((el, idx) => ({ label: (el.textContent || "").trim(), value: "", idx, el }));
     const hit = matchOption(targetValue, opts);
     if (hit && hit.el) {
       hit.el.click();
@@ -622,18 +679,45 @@
     } catch {}
   }
 
-  // ---------------- Floating Cyberpunk Status HUD (Top Frame Only) ----------------
+  // ---------------- Floating Cyberpunk Status HUD (Top Frame, Closed Shadow DOM) ----------------
+  let hudHost = null;
+  let hudShadow = null;
   let hudEl = null;
+  let activeRunId = 0;
+  let isRunning = false;
+  let lateHealTimer = null;
+  let pendingPreviewResolver = null;
+  const userEditedEls = new WeakSet();
+
+  function cancelPendingPreview() {
+    if (typeof pendingPreviewResolver === "function") {
+      const fn = pendingPreviewResolver;
+      pendingPreviewResolver = null;
+      fn({ selected: new Set(), cancelled: true });
+    }
+  }
+
   function ensureHud() {
     if (window !== window.top) return null;
-    if (hudEl && document.body.contains(hudEl)) return hudEl;
-    hudEl = document.createElement("div");
-    hudEl.id = "njc-autofill-hud";
-    Object.assign(hudEl.style, {
+    if (hudHost && document.body && document.body.contains(hudHost) && hudEl) return hudEl;
+    hudHost = document.createElement("div");
+    hudHost.id = "njc-autofill-hud-host";
+    Object.assign(hudHost.style, {
       position: "fixed",
       bottom: "16px",
       right: "16px",
       zIndex: "2147483647",
+      all: "initial",
+    });
+    hudHost.style.position = "fixed";
+    hudHost.style.bottom = "16px";
+    hudHost.style.right = "16px";
+    hudHost.style.zIndex = "2147483647";
+    // Closed ShadowRoot prevents page scripts from reading JCC URLs, preview values, op hints, or clicking HUD buttons!
+    hudShadow = hudHost.attachShadow({ mode: "closed" });
+    hudEl = document.createElement("div");
+    hudEl.id = "njc-autofill-hud";
+    Object.assign(hudEl.style, {
       width: "360px",
       maxHeight: "75vh",
       overflowY: "auto",
@@ -646,14 +730,18 @@
       fontSize: "12px",
       lineHeight: "1.45",
       padding: "12px 14px",
+      boxSizing: "border-box",
     });
-    document.body.appendChild(hudEl);
+    hudShadow.appendChild(hudEl);
+    document.body.appendChild(hudHost);
     return hudEl;
   }
 
   function escHtml(s) {
     return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
+
+  let extPrefsCache = { previewBeforeTyping: false, wizardAutoAdvance: true };
 
   function renderHud(state) {
     const el = ensureHud();
@@ -667,9 +755,18 @@
     if (state.message) {
       bodyHtml += `<div style="margin:6px 0;color:#cbd5e1">${escHtml(state.message)}</div>`;
     }
-    if (state.opHint) {
+    if (state.opHint || (state.opMatches && state.opMatches.length)) {
+      const matchRows = (state.opMatches || []).slice(0, 3).map((m, idx) => `
+        <div style="margin-top:4px;padding-top:4px;border-top:1px solid #1e3a5f;display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            <span style="color:#e0f2fe;font-weight:700">${escHtml(m.title)}</span>
+            ${m.vault ? `<span style="color:#7dd3fc"> (${escHtml(m.vault)})</span>` : ""}
+          </div>
+          ${m.op_hint ? `<button data-njc-copy-op="${idx}" style="background:#0ea5e9;color:#051019;border:none;border-radius:4px;padding:2px 6px;font-weight:700;cursor:pointer;font-size:10px;flex-shrink:0">Copy op</button>` : ""}
+        </div>`).join("");
       bodyHtml += `<div style="margin:6px 0;padding:6px 8px;background:#111c2d;border:1px solid #38bdf8;border-radius:6px;color:#bae6fd">
-        <b>1Password:</b> ${escHtml(state.opHint)}
+        <div><b>1Password:</b> ${escHtml(state.opHint || "Unlock locally with 1Password")}</div>
+        ${matchRows}
       </div>`;
     }
     if (state.uploaded && state.uploaded.length) {
@@ -677,6 +774,30 @@
     }
     if (state.summary) {
       bodyHtml += `<div style="margin:6px 0;color:#94a3b8">${escHtml(state.summary)}</div>`;
+    }
+    if (state.previewItems && state.previewItems.length) {
+      bodyHtml += `<div style="margin:8px 0;padding:8px;background:#0f172a;border:1px solid #38bdf8;border-radius:6px">
+        <div style="color:#7dd3fc;font-weight:700;margin-bottom:4px">PREVIEW BEFORE TYPING (${state.previewItems.length} fields)</div>
+        <div style="color:#94a3b8;font-size:10px;margin-bottom:6px">Uncheck any row to skip. Flagged AI/fuzzy rows start unchecked.</div>
+        <div style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
+          ${state.previewItems.map((p, idx) => `
+            <label style="display:flex;align-items:flex-start;gap:6px;padding:4px 6px;border-radius:4px;background:${p.flagged ? "#261a08" : "#111827"};border:1px solid ${p.flagged ? "#f59e0b" : "#1e293b"};cursor:pointer">
+              <input type="checkbox" data-njc-preview-idx="${idx}" ${p.checked ? "checked" : ""} style="margin-top:2px" />
+              <div style="min-width:0;flex:1">
+                <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">
+                  <span style="color:#e2e8f0;font-weight:700">${escHtml(p.label)}</span>
+                  <span style="padding:1px 4px;border-radius:3px;background:#1e293b;color:${p.flagged ? "#fcd34d" : "#6ee7b7"};font-size:10px">${escHtml(p.source)}</span>
+                  ${p.flagReason ? `<span style="color:#fbbf24;font-size:10px">⚠ ${escHtml(p.flagReason)}</span>` : ""}
+                </div>
+                <div style="color:#94a3b8;font-size:11px;white-space:pre-wrap;word-break:break-word;margin-top:2px">${escHtml(String(p.value || "").slice(0, 220))}${String(p.value || "").length > 220 ? "…" : ""}</div>
+              </div>
+            </label>`).join("")}
+        </div>
+        <div style="display:flex;gap:6px;margin-top:8px">
+          <button id="njc-btn-apply-preview" style="flex:1;background:#00f0b5;color:#051019;border:none;border-radius:6px;padding:6px 10px;font-weight:800;cursor:pointer">Apply Selected Fields</button>
+          <button id="njc-btn-cancel-preview" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:6px;padding:6px 8px;cursor:pointer">Skip Typing</button>
+        </div>
+      </div>`;
     }
     if (state.reasons && state.reasons.length) {
       bodyHtml += `<div style="margin:8px 0;padding:8px;background:#2a0f18;border:1px solid #ff4d6d;border-radius:6px">
@@ -710,19 +831,65 @@
         <span style="padding:2px 6px;border-radius:4px;background:${badgeBg};color:${badgeColor};font-weight:700;font-size:10px">${escHtml(state.badge || "READY")}</span>
       </div>
       ${bodyHtml}
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">
-        <button id="njc-btn-rerun" style="flex:1;background:#00f0b5;color:#051019;border:none;border-radius:6px;padding:6px 10px;font-weight:800;cursor:pointer">Autofill This Page</button>
-        ${state.jccJobUrl ? `<a href="${escHtml(state.jccJobUrl)}" target="_blank" style="background:#1e293b;color:#e2e8f0;text-decoration:none;border:1px solid #334155;border-radius:6px;padding:6px 8px">Open JCC ↗</a>` : ""}
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:8px;padding-top:6px;border-top:1px solid #1e293b;font-size:10px;color:#94a3b8">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="njc-pref-preview" ${extPrefsCache.previewBeforeTyping ? "checked" : ""} />
+          <span>Preview before typing</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="njc-pref-wizard" ${extPrefsCache.wizardAutoAdvance ? "checked" : ""} />
+          <span>Wizard Next (stops at Review)</span>
+        </label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+        <button id="njc-btn-rerun" ${isRunning ? "disabled" : ""} style="flex:1;background:#00f0b5;color:#051019;border:none;border-radius:6px;padding:6px 10px;font-weight:800;cursor:${isRunning ? "wait" : "pointer"};opacity:${isRunning ? "0.6" : "1"}">${isRunning ? "Running…" : "Autofill This Page"}</button>
+        ${state.jccJobUrl ? `<a href="${escHtml(state.jccJobUrl)}" target="_blank" rel="noopener noreferrer" style="background:#1e293b;color:#e2e8f0;text-decoration:none;border:1px solid #334155;border-radius:6px;padding:6px 8px">Open JCC ↗</a>` : ""}
         <button id="njc-btn-close" style="background:transparent;color:#94a3b8;border:1px solid #334155;border-radius:6px;padding:6px 8px;cursor:pointer">✕</button>
       </div>
     `;
 
-    el.querySelector("#njc-btn-close")?.addEventListener("click", () => el.remove());
-    el.querySelector("#njc-btn-rerun")?.addEventListener("click", () => {
+    el.querySelector("#njc-btn-close")?.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
+      cancelPendingPreview();
+      if (hudHost) hudHost.remove();
+      hudHost = null;
+      hudShadow = null;
+      hudEl = null;
+    });
+    el.querySelector("#njc-btn-rerun")?.addEventListener("click", (ev) => {
+      if (!ev.isTrusted || isRunning) return;
       if (activeContext) runAutofill(activeContext.ref, activeContext.serverUrl, { prepareIfMissing: false });
     });
+    el.querySelector("#njc-pref-preview")?.addEventListener("change", async (ev) => {
+      if (!ev.isTrusted) return;
+      const checked = Boolean(ev.target && ev.target.checked);
+      extPrefsCache.previewBeforeTyping = checked;
+      await sendBg({ type: "SET_EXT_PREFS", prefs: { previewBeforeTyping: checked } });
+    });
+    el.querySelector("#njc-pref-wizard")?.addEventListener("change", async (ev) => {
+      if (!ev.isTrusted) return;
+      const checked = Boolean(ev.target && ev.target.checked);
+      extPrefsCache.wizardAutoAdvance = checked;
+      await sendBg({ type: "SET_EXT_PREFS", prefs: { wizardAutoAdvance: checked } });
+    });
+    el.querySelectorAll("[data-njc-copy-op]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
+        const idx = Number(btn.getAttribute("data-njc-copy-op"));
+        const m = (state.opMatches || [])[idx];
+        if (!m || !m.op_hint) return;
+        try {
+          await navigator.clipboard.writeText(m.op_hint);
+          btn.textContent = "Copied ✓";
+          setTimeout(() => { btn.textContent = "Copy op"; }, 1400);
+        } catch {
+          btn.textContent = "Copy err";
+        }
+      });
+    });
     el.querySelectorAll("[data-njc-save-fact]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
         const idx = btn.getAttribute("data-njc-save-fact");
         const inp = el.querySelector(`#njc-fq-${idx}`);
         const q = inp?.getAttribute("data-njc-fact-q");
@@ -737,14 +904,202 @@
         }
       });
     });
+    if (typeof state.onPreviewApply === "function") {
+      el.querySelector("#njc-btn-apply-preview")?.addEventListener("click", (ev) => {
+        if (!ev.isTrusted) return;
+        const selected = new Set();
+        el.querySelectorAll("[data-njc-preview-idx]").forEach((cb) => {
+          if (cb.checked) selected.add(Number(cb.getAttribute("data-njc-preview-idx")));
+        });
+        state.onPreviewApply({ selected, cancelled: false });
+      });
+      el.querySelector("#njc-btn-cancel-preview")?.addEventListener("click", (ev) => {
+        if (!ev.isTrusted) return;
+        state.onPreviewApply({ selected: new Set(), cancelled: true });
+      });
+    }
+  }
+
+  function isExcludedChromeEl(el) {
+    return Boolean(
+      el.closest("#njc-autofill-hud-host, #njc-autofill-hud, nav, header, footer, [role='navigation'], [id*='cookie' i], [class*='cookie' i], [id*='onetrust' i], [class*='consent-banner' i]")
+    );
+  }
+
+  // Feature 2.7: Collect live DOM question schema LABELS ONLY (zero typed values, skips nav/footer/passwords/hidden/secrets)
+  function collectDomQuestionSchema(root) {
+    const out = [];
+    const seen = new Set();
+    const pushQ = (q) => {
+      const lab = cleanLabel(q.label);
+      const nm = String(q.name || "").trim();
+      if (!lab && !nm) return;
+      if (SECRET_LABEL_RE.test(lab) || SECRET_LABEL_RE.test(nm)) return;
+      const key = `${nm.toLowerCase()}||${norm(lab)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        label: lab || nm,
+        name: nm,
+        type: q.type || "input_text",
+        required: Boolean(q.required),
+        options: Array.isArray(q.options) ? q.options.slice(0, 50) : [],
+      });
+    };
+
+    for (const fi of queryAllDeep(root, 'input[type="file"]')) {
+      if (isExcludedChromeEl(fi)) continue;
+      pushQ({ label: getFieldLabel(fi), name: fi.getAttribute("name") || fi.id || "", type: "input_file", required: isFieldRequired(fi) });
+    }
+    for (const el of queryAllDeep(
+      root,
+      'input:not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]):not([type="search"]), textarea'
+    ).filter((e) => isVisible(e) && !isExcludedChromeEl(e))) {
+      const tag = el.tagName.toLowerCase();
+      const itype = tag === "textarea" ? "textarea" : (el.getAttribute("type") || "text").toLowerCase();
+      pushQ({ label: getFieldLabel(el), name: el.getAttribute("name") || el.id || "", type: itype === "textarea" ? "textarea" : "input_text", required: isFieldRequired(el) });
+    }
+    for (const sel of queryAllDeep(root, "select").filter((e) => isVisible(e) && !isExcludedChromeEl(e))) {
+      const opts = Array.from(sel.options)
+        .map((o) => o.text.trim())
+        .filter((t) => t && !/^(select|choose|please\s+select)/i.test(t));
+      pushQ({ label: getFieldLabel(sel), name: sel.getAttribute("name") || sel.id || "", type: "select", required: isFieldRequired(sel), options: opts });
+    }
+    for (const btn of queryAllDeep(root, 'button[aria-haspopup="listbox"]').filter((e) => isVisible(e) && !isExcludedChromeEl(e))) {
+      pushQ({ label: getFieldLabel(btn), name: btn.getAttribute("data-automation-id") || btn.id || "", type: "select", required: isFieldRequired(btn) });
+    }
+    const rGroups = new Map();
+    for (const r of queryAllDeep(root, 'input[type="radio"]')) {
+      if (isExcludedChromeEl(r)) continue;
+      const rVis = isVisible(r) || (r.closest("label") && isVisible(r.closest("label")));
+      if (!rVis) continue;
+      const gn = r.getAttribute("name") || getFieldLabel(r);
+      if (!gn) continue;
+      if (!rGroups.has(gn)) rGroups.set(gn, []);
+      rGroups.get(gn).push(r);
+    }
+    for (const [gn, radios] of rGroups.entries()) {
+      const wrap = radios[0].closest("fieldset, .field, .application-question, .ashby-application-form-field-entry, [role='radiogroup']");
+      const ql = cleanLabel(wrap?.querySelector("legend, .ashby-application-form-question-title, label")?.textContent || gn);
+      const opts = radios.map((r) => getFieldLabel(r) || r.value).filter(Boolean);
+      pushQ({ label: ql, name: gn, type: "radio", required: radios.some(isFieldRequired), options: opts });
+    }
+    return out.slice(0, 120);
+  }
+
+  // Feature 2.1: Bounded multi-step wizard helpers (HARD DENY on Submit/Apply/Send/Consent/Login!)
+  function buttonMetaBlob(btn) {
+    return [
+      btn.textContent || "",
+      btn.getAttribute("aria-label") || "",
+      btn.getAttribute("title") || "",
+      btn.getAttribute("name") || "",
+      btn.id || "",
+      btn.getAttribute("value") || "",
+      btn.getAttribute("data-automation-id") || "",
+    ].join(" ");
+  }
+
+  function findSafeNextButton(root) {
+    const candidates = queryAllDeep(root, 'button, a[role="button"], input[type="button"]').filter(isVisible);
+    for (const btn of candidates) {
+      if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+      if (isExcludedChromeEl(btn)) continue;
+      const tag = btn.tagName.toLowerCase();
+      // Never click a native submit input!
+      if (tag === "input" && (btn.getAttribute("type") || "").toLowerCase() === "submit") continue;
+      const label = (btn.innerText || btn.textContent || btn.getAttribute("aria-label") || btn.value || "").replace(/\s+/g, " ").trim();
+      const meta = buttonMetaBlob(btn);
+      if (NEVER_CLICK_DENY_RE.test(meta) || NEVER_CLICK_DENY_RE.test(label)) continue;
+      // ALWAYS require the visible button label itself to match the strict Next/Continue allowlist!
+      if (!NEXT_STEP_ALLOW_RE.test(label)) continue;
+      // Default <button> inside a <form> has type === "submit": only allow it inside known multi-step wizard footers!
+      const aid = (btn.getAttribute("data-automation-id") || "").toLowerCase();
+      const isKnownWizardFooter =
+        aid === "bottom-navigation-next-button" ||
+        aid === "pagefooter-nextbutton" ||
+        Boolean(btn.closest('.jobs-easy-apply-modal, [data-automation-id="bottom-navigation"], [data-automation-id*="pageFooter"]'));
+      if (tag === "button" && String(btn.type || "").toLowerCase() === "submit" && !isKnownWizardFooter) {
+        continue;
+      }
+      return btn;
+    }
+    return null;
+  }
+
+  function isReviewOrSubmitStep(root) {
+    const submitBtn = queryAllDeep(root, 'button, input[type="submit"]').find((b) => {
+      if (!isVisible(b) || isExcludedChromeEl(b)) return false;
+      const t = (b.innerText || b.textContent || b.value || "").replace(/\s+/g, " ").trim();
+      const aid = (b.getAttribute("data-automation-id") || "").toLowerCase();
+      return /\b(submit(\s+application)?|send\s+application|complete\s+application|apply\s+now)\b/i.test(t) || aid.includes("submit");
+    });
+    if (submitBtn) return true;
+    const headings = queryAllDeep(root, "h1, h2, h3").filter(isVisible).map((h) => (h.textContent || "").trim()).join(" ");
+    if (/\breview(\s+your)?\s+application\b/i.test(headings) && !findSafeNextButton(root)) return true;
+    return false;
+  }
+
+  function domStepSignature(root) {
+    const labels = queryAllDeep(root, "input, textarea, select")
+      .filter((e) => isVisible(e) && !isExcludedChromeEl(e))
+      .slice(0, 30)
+      .map((el) => `${el.tagName}:${el.getAttribute("name") || el.id || getFieldLabel(el)}`);
+    return `${window.location.href}||${labels.join("|")}`;
+  }
+
+  function waitForPreviewDecision(hudState) {
+    if (window !== window.top) {
+      // Subframes cannot render HUD: NEVER silently type flagged/fuzzy/AI rows; only apply clean verified rows when previewBeforeTyping is off!
+      const clean = new Set();
+      if (!extPrefsCache.previewBeforeTyping) {
+        (hudState.previewItems || []).forEach((p, idx) => {
+          if (p.checked && !p.flagged) clean.add(idx);
+        });
+      }
+      return Promise.resolve({ selected: clean, cancelled: Boolean(extPrefsCache.previewBeforeTyping) });
+    }
+    cancelPendingPreview();
+    return new Promise((resolve) => {
+      pendingPreviewResolver = resolve;
+      renderHud({
+        ...hudState,
+        onPreviewApply: (decision) => {
+          pendingPreviewResolver = null;
+          resolve(decision);
+        },
+      });
+    });
   }
 
   let activeContext = null;
 
   async function runAutofill(ref, serverUrl, opts = {}) {
+    const myRunId = ++activeRunId;
+    isRunning = true;
+    cancelPendingPreview();
+    if (lateHealTimer) {
+      clearTimeout(lateHealTimer);
+      lateHealTimer = null;
+    }
+    try {
+      return await _runAutofillInner(myRunId, ref, serverUrl, opts);
+    } finally {
+      if (myRunId === activeRunId) {
+        isRunning = false;
+      }
+    }
+  }
+
+  async function _runAutofillInner(myRunId, ref, serverUrl, opts = {}) {
     activeContext = { ref, serverUrl };
     const ats = detectATS();
     const jccJobUrl = serverUrl ? `${serverUrl.replace(/\/+$/, "")}/job?ref=${encodeURIComponent(ref)}` : "";
+
+    const prefResp = await sendBg({ type: "GET_EXT_PREFS" });
+    if (prefResp && prefResp.ok && prefResp.prefs) {
+      extPrefsCache = Object.assign({}, extPrefsCache, prefResp.prefs);
+    }
 
     renderHud({
       ref,
@@ -774,8 +1129,9 @@
     }
 
     const { packet, resumePdf, coverPdf, fileErrors, opInfo } = bundle;
+    const opMatches = (opInfo && opInfo.portal_logins && Array.isArray(opInfo.portal_logins.matches)) ? opInfo.portal_logins.matches : [];
     const opHint = opInfo && opInfo.identity
-      ? `Identity: ${opInfo.identity} (vault: ${opInfo.vault || "Job Hunter"})${opInfo.portal_logins?.matches?.length ? ` · Saved login: ${opInfo.portal_logins.matches[0].title}` : ""}`
+      ? `Identity: ${opInfo.identity} (vault: ${opInfo.vault || "Identity"})${opMatches.length ? ` · ${opMatches.length} saved login(s)` : ""}`
       : packet.onepassword_identity
         ? `Identity: ${packet.onepassword_identity}`
         : "";
@@ -789,423 +1145,656 @@
       }
     }
 
-    const root = getFormRoot(ats);
-    const blockers = detectBlockers(root);
-    if (blockers.length) {
-      const report = {
-        ok: false,
-        ats,
-        url: window.location.href,
-        blockers,
-        filled: [],
-        uploaded: [],
-        failed: [],
-        unmatched_required: [],
-        human_gates: packet.human_gates || [],
-      };
-      if (window === window.top) {
-        await sendBg({ type: "REPORT_FILL_OUTCOME", ref, serverUrl, report });
-      }
-      renderHud({
-        ref,
-        status: "error",
-        badge: blockers[0].kind.toUpperCase(),
-        opHint,
-        reasons: blockers.map((b) => b.detail),
-        jccJobUrl,
-      });
-      return report;
-    }
-
     const filled = [];
     const uploaded = [];
     const failed = [];
     const skipped = [];
     const unmatchedRequired = [];
     const humanGates = [];
-    const filledElements = [];
+    const pendingAiSkipped = [];
+    let resumeUploaded = false;
+    let coverUploaded = false;
+    let wizardStepsWalked = 0;
 
     for (const fe of fileErrors || []) {
       failed.push({ label: "PDF fetch", error: fe });
     }
 
-    // STEP 1: Attach Tailored Resume PDF & Tailored Cover Letter PDF FIRST!
-    const fileInputs = queryAllDeep(root, 'input[type="file"]');
-    let resumeUploaded = false;
-    let coverUploaded = false;
+    const maxSteps = extPrefsCache.wizardAutoAdvance ? MAX_WIZARD_STEPS : 1;
+    const syncedStepSigs = new Set();
+    const visitedStepSigs = new Set();
 
-    for (const fi of fileInputs) {
-      const label = getFieldLabel(fi);
-      const name = fi.getAttribute("name") || fi.id || "";
-      const combo = `${label} ${name}`;
-      if (COVER_RE.test(combo)) {
-        if (coverPdf && !coverUploaded) {
-          const r = await attachFileToInput(fi, coverPdf);
+    for (let step = 1; step <= maxSteps; step++) {
+      if (myRunId !== activeRunId) return { ok: false, cancelled: true };
+      wizardStepsWalked = step;
+      const root = getFormRoot(ats);
+      const curStepSig = domStepSignature(root);
+      visitedStepSigs.add(curStepSig);
+      const blockers = detectBlockers(root);
+      if (blockers.length) {
+        const report = {
+          ok: false,
+          ats,
+          wizard_steps: wizardStepsWalked,
+          url: window.location.href,
+          blockers,
+          filled,
+          uploaded,
+          failed,
+          unmatched_required: unmatchedRequired,
+          pending_ai_skipped: pendingAiSkipped,
+          human_gates: humanGates.length ? humanGates : (packet.human_gates || []),
+        };
+        await sendBg({ type: "REPORT_FILL_OUTCOME", ref, serverUrl, report });
+        renderHud({
+          ref,
+          status: "error",
+          badge: blockers[0].kind.toUpperCase(),
+          opHint,
+          opMatches,
+          uploaded,
+          reasons: blockers.map((b) => b.detail),
+          jccJobUrl,
+        });
+        return report;
+      }
+
+      const stepFailedStart = failed.length;
+      const stepUnmatchedStart = unmatchedRequired.length;
+      const stepGatesStart = humanGates.length;
+      const stepPendingAiStart = pendingAiSkipped.length;
+
+      // STEP 1: Attach Tailored Resume PDF & Tailored Cover Letter PDF FIRST!
+      const fileInputs = queryAllDeep(root, 'input[type="file"]').filter((e) => !isExcludedChromeEl(e));
+      let attachedResumeThisStep = false;
+      for (const fi of fileInputs) {
+        const label = getFieldLabel(fi);
+        const name = fi.getAttribute("name") || fi.id || "";
+        const combo = `${label} ${name}`;
+        if (COVER_RE.test(combo)) {
+          if (coverPdf && !coverUploaded) {
+            const r = await attachFileToInput(fi, coverPdf);
+            if (r.ok) {
+              coverUploaded = true;
+              uploaded.push({ label: label || "Cover Letter", file: coverPdf.filename });
+            } else {
+              failed.push({ label: label || "Cover Letter", error: r.error });
+            }
+          }
+          continue;
+        }
+        if (OTHER_UPLOAD_RE.test(combo) && !RESUME_RE.test(combo)) {
+          skipped.push({ label: label || name, reason: "other_document_upload" });
+          continue;
+        }
+        if (!resumeUploaded && resumePdf) {
+          const r = await attachFileToInput(fi, resumePdf);
           if (r.ok) {
-            coverUploaded = true;
-            uploaded.push({ label: label || "Cover Letter", file: coverPdf.filename });
+            resumeUploaded = true;
+            attachedResumeThisStep = true;
+            uploaded.push({ label: label || "Resume", file: resumePdf.filename });
           } else {
-            failed.push({ label: label || "Cover Letter", error: r.error });
+            failed.push({ label: label || "Resume", error: r.error });
           }
         }
-        continue;
       }
-      if (OTHER_UPLOAD_RE.test(combo) && !RESUME_RE.test(combo)) {
-        skipped.push({ label: label || name, reason: "other_document_upload" });
-        continue;
+
+      if (attachedResumeThisStep) {
+        renderHud({
+          ref,
+          status: "ok",
+          badge: "PARSING CV",
+          message: "Attached tailored CV PDF. Waiting 2s for ATS resume parser to settle before filling verified fields…",
+          uploaded,
+          opHint,
+          opMatches,
+          jccJobUrl,
+        });
+        await sleep(2200);
+        if (myRunId !== activeRunId) return { ok: false, cancelled: true };
       }
-      if (!resumeUploaded && resumePdf) {
-        const r = await attachFileToInput(fi, resumePdf);
-        if (r.ok) {
-          resumeUploaded = true;
-          uploaded.push({ label: label || "Resume", file: resumePdf.filename });
-        } else {
-          failed.push({ label: label || "Resume", error: r.error });
+
+      if (!coverUploaded && packet.cover_letter?.text) {
+        const manualCl = queryAllDeep(root, "button, a").find(
+          (b) => isVisible(b) && !isExcludedChromeEl(b) && /enter\s+manually|paste.*cover\s+letter/i.test(b.textContent || "") && /cover/i.test((b.closest(".field, div")?.textContent || "").slice(0, 120))
+        );
+        if (manualCl) {
+          manualCl.click();
+          await sleep(250);
         }
       }
-    }
 
-    // Wait for async ATS resume parsers (Greenhouse/Ashby/Lever/Workday) to finish populating fields
-    // so they don't clobber our verified answers!
-    if (resumeUploaded) {
+      // Feature 2.7: Sync live DOM discovered question LABELS ONLY back to JCC (at most once per step signature!)
+      const domQuestions = collectDomQuestionSchema(root);
+      if (domQuestions.length && serverUrl && !syncedStepSigs.has(curStepSig)) {
+        const knownLabels = new Set((packet.field_plan || []).map((fp) => norm(fp.label || "")).filter(Boolean));
+        const knownNames = new Set((packet.field_plan || []).map((fp) => String(fp.name || "").trim().toLowerCase()).filter(Boolean));
+        const hasNewLabels = domQuestions.some((dq) => {
+          const nl = norm(dq.label);
+          const nm = String(dq.name || "").trim().toLowerCase();
+          return (nl && !knownLabels.has(nl)) && (!nm || !knownNames.has(nm));
+        });
+        if (packet.form_probe?.fill_mode === "needs_browser_probe" || (packet.field_plan || []).length === 0 || hasNewLabels) {
+          syncedStepSigs.add(curStepSig);
+          const syncRes = await sendBg({
+            type: "SYNC_DOM_QUESTIONS",
+            ref,
+            ats,
+            url: window.location.href,
+            questions: domQuestions,
+          });
+          if (myRunId !== activeRunId) return { ok: false, cancelled: true };
+          if (syncRes && syncRes.ok && syncRes.result && syncRes.result.packet) {
+            Object.assign(packet, syncRes.result.packet);
+          }
+        }
+      }
+
+      // STEP 2A: Live DOM AI Pre-Scan for open-ended questions (NEVER consent/EEO/unapproved AI/ask_human/skip_optional!)
+      const textControls = queryAllDeep(
+        root,
+        'input:not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]):not([type="search"]), textarea'
+      ).filter((e) => isVisible(e) && !isExcludedChromeEl(e));
+
+      const openEndedMissing = [];
+      for (const el of textControls) {
+        const label = getFieldLabel(el);
+        const name = el.getAttribute("name") || el.id || "";
+        const tag = el.tagName.toLowerCase();
+        const itype = tag === "textarea" ? "textarea" : (el.getAttribute("type") || "text").toLowerCase();
+        const isCombo =
+          el.getAttribute("role") === "combobox" ||
+          el.getAttribute("aria-autocomplete") === "list" ||
+          /^react-select-/.test(el.id || "");
+        if (!isOpenEndedCandidate(label, itype, isCombo)) continue;
+        const curPlan = resolveFieldPlan(label, name, itype, packet);
+        if (curPlan && ["human_consent", "skip_voluntary", "ask_human", "skip_optional", "upload", "review_ai_draft"].includes(curPlan.action)) {
+          continue;
+        }
+        const hasStrongAnswer = Boolean(
+          curPlan &&
+            curPlan.value &&
+            (curPlan.source === "job_answer" || curPlan.source === "ai_draft" || String(curPlan.source || "").startsWith("fact:"))
+        );
+        if (!hasStrongAnswer) {
+          openEndedMissing.push({ label: cleanLabel(label), type: itype, required: isFieldRequired(el) });
+        }
+      }
+
+      if (openEndedMissing.length && serverUrl) {
+        renderHud({
+          ref,
+          status: "ok",
+          badge: "AI DRAFTING",
+          message: `Pre-scanning ${openEndedMissing.length} open-ended question${openEndedMissing.length === 1 ? "" : "s"} with grounded AI from your CV…`,
+          uploaded,
+          opHint,
+          opMatches,
+          jccJobUrl,
+        });
+        const aiRes = await sendBg({
+          type: "DRAFT_OPEN_QUESTIONS",
+          ref,
+          serverUrl,
+          questions: openEndedMissing,
+        });
+        if (myRunId !== activeRunId) return { ok: false, cancelled: true };
+        if (aiRes && aiRes.ok && aiRes.result) {
+          if (aiRes.result.packet) {
+            Object.assign(packet, aiRes.result.packet);
+          } else if (Array.isArray(aiRes.result.answers)) {
+            packet.job_answers = aiRes.result.answers;
+          }
+        }
+      }
+
+      // STEP 2B: Dry-run build ALL planned actions for this step (Feature 2.8 Per-Field Preview Gate!)
+      const stepOps = [];
+      const stepUnmatched = [];
+      const stepHumanGates = [];
+      const stepFailed = [];
+
+      function queuePlanOp(op) {
+        const plan = op.plan;
+        if (plan.action === "upload") return;
+        if (plan.action === "skip_voluntary" || plan.action === "skip_optional") {
+          skipped.push({ label: op.label || op.name, reason: plan.action });
+          return;
+        }
+        if (plan.action === "human_consent") {
+          if (op.highlightEl) highlightGate(op.highlightEl, "#f59e0b", "Human consent / compliance required");
+          stepHumanGates.push({ kind: "consent", label: op.label || op.name });
+          return;
+        }
+        if (plan.action === "ask_human") {
+          if (op.isMissingRequired()) {
+            if (op.highlightEl) highlightGate(op.highlightEl, "#a78bfa", "Missing confirmed fact");
+            stepUnmatched.push({ label: op.label || op.name, name: op.name, type: op.ftype });
+          } else {
+            skipped.push({ label: op.label || op.name, reason: "ask_human_optional" });
+          }
+          return;
+        }
+        if (plan.action === "review_ai_draft") {
+          const draftTxt = sanitizeFieldValue(plan.draft_value || "", op.label, op.name);
+          const gNote = (plan.grounding_issues && plan.grounding_issues[0]) || "Flagged AI draft requires review";
+          if (op.highlightEl) highlightGate(op.highlightEl, "#f59e0b", gNote);
+          if (draftTxt) {
+            const ruleHit = violatesRules(draftTxt, packet.rules);
+            if (ruleHit) {
+              stepFailed.push({ label: op.label || op.name, error: "Blocked by profile rule: " + ruleHit });
+              return;
+            }
+            stepOps.push({
+              ...op,
+              value: draftTxt,
+              source: "ai_draft (flagged)",
+              match_kind: "ai_draft",
+              ai_drafted: true,
+              flagged: true,
+              flagReason: gNote,
+              checked: false,
+              isReviewAiDraft: true,
+            });
+          } else {
+            pendingAiSkipped.push(op.label || op.name);
+          }
+          return;
+        }
+
+        const cleanVal = sanitizeFieldValue(plan.value, op.label, op.name);
+        if (!cleanVal) {
+          if (op.isMissingRequired()) {
+            if (op.highlightEl) highlightGate(op.highlightEl, "#a78bfa", "Missing confirmed fact");
+            stepUnmatched.push({ label: op.label || op.name, name: op.name, type: op.ftype });
+          } else {
+            skipped.push({ label: op.label || op.name, reason: "unmatched_optional" });
+          }
+          return;
+        }
+        const ruleHit = violatesRules(cleanVal, packet.rules);
+        if (ruleHit) {
+          if (op.highlightEl) highlightGate(op.highlightEl, "#ff4d6d", "Blocked by standing profile rule: " + ruleHit);
+          stepFailed.push({ label: op.label || op.name, error: "Blocked by profile rule: " + ruleHit });
+          return;
+        }
+        const isSubOrFuzzy = plan.match_kind === "substring" || plan.match_kind === "fuzzy" || plan.match_kind === "composer";
+        const isFlagged = Boolean(plan.needs_review || isSubOrFuzzy);
+        const flagReason = plan.needs_review
+          ? "Needs review"
+          : isSubOrFuzzy
+            ? `${plan.match_kind} match`
+            : "";
+        stepOps.push({
+          ...op,
+          value: cleanVal,
+          source: plan.source || "packet",
+          match_kind: plan.match_kind || "exact",
+          ai_drafted: Boolean(plan.ai_drafted || plan.source === "ai_draft"),
+          flagged: isFlagged,
+          flagReason,
+          // Flagged AI/substring/fuzzy rows ALWAYS start unchecked as advertised!
+          checked: !isFlagged,
+        });
+      }
+
+      for (const el of textControls) {
+        const label = getFieldLabel(el);
+        const name = el.getAttribute("name") || el.id || "";
+        const tag = el.tagName.toLowerCase();
+        const itype = tag === "textarea" ? "textarea" : (el.getAttribute("type") || "text").toLowerCase();
+        const required = isFieldRequired(el);
+        const isCombo =
+          el.getAttribute("role") === "combobox" ||
+          el.getAttribute("aria-autocomplete") === "list" ||
+          /^react-select-/.test(el.id || "");
+        queuePlanOp({
+          kind: isCombo ? "combobox" : "text",
+          el,
+          highlightEl: el,
+          label,
+          name,
+          ftype: itype,
+          required,
+          plan: resolveFieldPlan(label, name, itype, packet),
+          isMissingRequired: () => required && !String(el.value || "").trim(),
+        });
+      }
+
+      for (const sel of queryAllDeep(root, "select").filter((e) => isVisible(e) && !isExcludedChromeEl(e))) {
+        const label = getFieldLabel(sel);
+        const name = sel.getAttribute("name") || sel.id || "";
+        const required = isFieldRequired(sel);
+        const optTexts = Array.from(sel.options).map((o) => o.text.trim()).filter(Boolean);
+        queuePlanOp({
+          kind: "select",
+          el: sel,
+          highlightEl: sel,
+          label,
+          name,
+          ftype: "select",
+          required,
+          plan: resolveFieldPlan(label, name, "select", packet, optTexts),
+          isMissingRequired: () => required && !sel.value,
+        });
+      }
+
+      for (const btn of queryAllDeep(root, 'button[aria-haspopup="listbox"]').filter((e) => isVisible(e) && !isExcludedChromeEl(e))) {
+        const label = getFieldLabel(btn);
+        const name = btn.getAttribute("data-automation-id") || btn.id || "";
+        const required = isFieldRequired(btn);
+        queuePlanOp({
+          kind: "listbox",
+          el: btn,
+          highlightEl: btn,
+          label,
+          name,
+          ftype: "listbox",
+          required,
+          plan: resolveFieldPlan(label, name, "select", packet),
+          isMissingRequired: () => required && /^(select|choose|--\s*select|\s*)$/i.test((btn.textContent || "").trim()),
+        });
+      }
+
+      const radioGroups = new Map();
+      for (const r of queryAllDeep(root, 'input[type="radio"]')) {
+        if (isExcludedChromeEl(r)) continue;
+        const rVis = isVisible(r) || (r.closest("label") && isVisible(r.closest("label")));
+        if (!rVis) continue;
+        const gname = r.getAttribute("name") || getFieldLabel(r);
+        if (!gname) continue;
+        if (!radioGroups.has(gname)) radioGroups.set(gname, []);
+        radioGroups.get(gname).push(r);
+      }
+      for (const [gname, radios] of radioGroups.entries()) {
+        const wrap = radios[0].closest("fieldset, .field, .application-question, .ashby-application-form-field-entry, [role='radiogroup']");
+        const qLabel = cleanLabel(wrap?.querySelector("legend, .ashby-application-form-question-title, label")?.textContent || gname);
+        const req = radios.some(isFieldRequired);
+        const optTexts = radios.map((r) => getFieldLabel(r) || r.value).filter(Boolean);
+        queuePlanOp({
+          kind: "radio",
+          radios,
+          highlightEl: wrap || radios[0],
+          label: qLabel,
+          name: gname,
+          ftype: "radio",
+          required: req,
+          plan: resolveFieldPlan(qLabel, gname, "radio", packet, optTexts),
+          isMissingRequired: () => req && !radios.some((r) => r.checked),
+        });
+      }
+
+      for (const entry of queryAllDeep(root, ".ashby-application-form-field-entry")) {
+        if (isExcludedChromeEl(entry)) continue;
+        const btns = Array.from(entry.querySelectorAll('button[type="button"]')).filter(isVisible);
+        if (btns.length !== 2) continue;
+        const texts = btns.map((b) => norm(b.textContent));
+        if (!(texts.includes("yes") && texts.includes("no"))) continue;
+        const qLabel = cleanLabel(entry.querySelector(".ashby-application-form-question-title, label")?.textContent || "");
+        const req = Boolean(entry.querySelector('[class*="_required_"]'));
+        queuePlanOp({
+          kind: "ashby_toggle",
+          btns,
+          texts,
+          highlightEl: entry,
+          label: qLabel,
+          name: "",
+          ftype: "boolean",
+          required: req,
+          plan: resolveFieldPlan(qLabel, "", "boolean", packet),
+          isMissingRequired: () => req,
+        });
+      }
+
+      // Highlight human consent checkboxes — scan native (including sr-only/opacity:0 with visible label) AND ARIA [role="checkbox"] AND server field_plan!
+      const seenConsent = new Set();
+      for (const cb of queryAllDeep(root, 'input[type="checkbox"], [role="checkbox"]')) {
+        if (isExcludedChromeEl(cb)) continue;
+        const wrapLbl = cb.closest("label");
+        if (!isVisible(cb) && !(wrapLbl && isVisible(wrapLbl))) continue;
+        const label = getFieldLabel(cb);
+        const name = cb.getAttribute("name") || cb.id || "";
+        const fpMatch = (packet.field_plan || []).find((fp) => fp.action === "human_consent" && (
+          (name && fp.name && fp.name.toLowerCase() === name.toLowerCase()) ||
+          (label && fp.label && norm(fp.label) === norm(label))
+        ));
+        if (CONSENT_RE.test(label) || CONSENT_RE.test(name) || fpMatch) {
+          const ck = norm(label || name);
+          if (ck && seenConsent.has(ck)) continue;
+          if (ck) seenConsent.add(ck);
+          highlightGate(wrapLbl || cb, "#f59e0b", "Consent checkbox — candidate must review & check");
+          stepHumanGates.push({ kind: "consent", label: label || name });
+        }
+      }
+
+      stepFailed.forEach((f) => failed.push(f));
+      stepUnmatched.forEach((u) => unmatchedRequired.push(u));
+      stepHumanGates.forEach((g) => humanGates.push(g));
+
+      // Feature 2.8: Pause for interactive Preview Checklist if user enabled it OR any row is flagged (AI/fuzzy)
+      let approvedIndices = new Set(stepOps.map((_, idx) => idx));
+      let userSkippedPreview = false;
+      const hasFlagged = stepOps.some((o) => o.flagged);
+      if (stepOps.length && (extPrefsCache.previewBeforeTyping || hasFlagged)) {
+        const decision = await waitForPreviewDecision({
+          ref,
+          status: hasFlagged ? "warn" : "ok",
+          badge: `STEP ${step} PREVIEW`,
+          message: hasFlagged
+            ? "Flagged AI/fuzzy draft detected. Review checked fields before typing."
+            : "Review planned fields below, then click Apply Selected Fields.",
+          opHint,
+          opMatches,
+          uploaded,
+          previewItems: stepOps.map((o) => ({
+            label: o.label || o.name,
+            source: o.source,
+            value: o.value,
+            flagged: o.flagged,
+            flagReason: o.flagReason,
+            checked: o.checked,
+          })),
+          jccJobUrl,
+        });
+        if (myRunId !== activeRunId) return { ok: false, cancelled: true };
+        approvedIndices = decision && decision.selected instanceof Set ? decision.selected : new Set();
+        userSkippedPreview = Boolean(decision && decision.cancelled);
+      }
+
+      // STEP 3: Execute ONLY approved operations for this step
+      const filledElements = [];
+      for (let idx = 0; idx < stepOps.length; idx++) {
+        const op = stepOps[idx];
+        const fillMeta = {
+          ai_drafted: Boolean(op.ai_drafted || op.isReviewAiDraft),
+          flagged: Boolean(op.flagged),
+          match_kind: op.match_kind || "exact",
+        };
+        if (!approvedIndices.has(idx)) {
+          skipped.push({ label: op.label || op.name, reason: op.isReviewAiDraft ? "unapproved_ai_draft" : "unchecked_in_preview" });
+          if (op.isReviewAiDraft) {
+            pendingAiSkipped.push(op.label || op.name);
+          } else if (op.required && op.isMissingRequired()) {
+            unmatchedRequired.push({ label: op.label || op.name, name: op.name, type: op.ftype });
+          }
+          continue;
+        }
+        if (op.kind === "combobox") {
+          const res = await fillCombobox(op.el, op.value);
+          if (res.ok) {
+            filled.push({ label: op.label || op.name, source: op.source, method: res.method, value: res.selected, verified: true, ...fillMeta });
+          } else {
+            highlightGate(op.el, "#ff4d6d", res.error);
+            failed.push({ label: op.label || op.name, error: res.error });
+          }
+        } else if (op.kind === "text") {
+          const res = await setTextInputSafe(op.el, op.value);
+          if (res.ok) {
+            const entry = { label: op.label || op.name, source: op.source, method: res.method, verified: true, ...fillMeta };
+            filled.push(entry);
+            filledElements.push({ el: op.el, expected: op.value, inputType: op.ftype, label: op.label || op.name, reportEntry: entry });
+            op.el.addEventListener("input", (ev) => {
+              if (ev.isTrusted) userEditedEls.add(op.el);
+            }, { once: true });
+            if (op.ai_drafted || op.isReviewAiDraft) {
+              highlightGate(op.el, "#38bdf8", "AI drafted from your CV — review before Submit");
+            }
+          } else {
+            highlightGate(op.el, "#ff4d6d", res.error);
+            failed.push({ label: op.label || op.name, error: res.error });
+          }
+        } else if (op.kind === "select") {
+          const opts = Array.from(op.el.options).map((o) => ({ label: o.text.trim(), value: o.value }));
+          const hit = matchOption(op.value, opts);
+          if (hit) {
+            op.el.value = hit.value;
+            op.el.dispatchEvent(new Event("input", { bubbles: true }));
+            op.el.dispatchEvent(new Event("change", { bubbles: true }));
+            filled.push({ label: op.label || op.name, source: op.source, method: "select", value: hit.label, verified: true, ...fillMeta });
+          } else if (op.required) {
+            highlightGate(op.el, "#ff4d6d", "Dropdown option did not match cleanly");
+            failed.push({ label: op.label || op.name, error: `No option matched '${op.value}'` });
+          }
+        } else if (op.kind === "listbox") {
+          const res = await fillAriaListboxButton(op.el, op.value);
+          if (res.ok) filled.push({ label: op.label || op.name, source: op.source, method: res.method, value: res.selected, verified: true, ...fillMeta });
+          else if (op.required) failed.push({ label: op.label || op.name, error: res.error });
+        } else if (op.kind === "radio") {
+          const opts = op.radios.map((r) => ({ label: getFieldLabel(r) || r.value, value: r.value, el: r }));
+          const hit = matchOption(op.value, opts);
+          if (hit && hit.el) {
+            hit.el.click();
+            hit.el.dispatchEvent(new Event("change", { bubbles: true }));
+            filled.push({ label: op.label || op.name, source: op.source, method: "radio", value: hit.label, verified: true, ...fillMeta });
+          } else if (op.required) {
+            failed.push({ label: op.label || op.name, error: `No radio matched '${op.value}'` });
+          }
+        } else if (op.kind === "ashby_toggle") {
+          const wantYes = /^(yes|true|i am|authorized)\b/i.test(String(op.value));
+          const wantNo = /^(no|false|never|none|not)\b/i.test(String(op.value));
+          const targetBtn = wantYes ? op.btns[op.texts.indexOf("yes")] : wantNo ? op.btns[op.texts.indexOf("no")] : null;
+          if (targetBtn) {
+            targetBtn.click();
+            filled.push({ label: op.label, source: op.source, method: "ashby_toggle", value: wantYes ? "Yes" : "No", verified: true, ...fillMeta });
+          } else if (op.required) {
+            highlightGate(op.highlightEl || op.btns[0], "#ff4d6d", `Yes/No toggle did not match '${op.value}'`);
+            failed.push({ label: op.label, error: `Yes/No toggle did not match '${op.value}'` });
+          }
+        }
+      }
+
+      // STEP 4: Final full-form readback audit + auto-heal
+      await sleep(300);
+      if (myRunId !== activeRunId) return { ok: false, cancelled: true };
+      let stepReadbackFailed = false;
+      for (const item of filledElements) {
+        const actual = normalizeForCompare(item.el.value, item.inputType);
+        const exp = normalizeForCompare(item.expected, item.inputType);
+        if (actual !== exp) {
+          const retry = await setTextInputSafe(item.el, item.expected);
+          if (!retry.ok) {
+            item.reportEntry.verified = false;
+            stepReadbackFailed = true;
+            highlightGate(item.el, "#ff4d6d", "Field reverted after blur");
+            failed.push({ label: item.label, error: "Reverted after blur on final readback audit" });
+          }
+        }
+      }
+      if (attachedResumeThisStep && filledElements.length) {
+        const healRunId = myRunId;
+        const healSnapshot = filledElements.slice();
+        lateHealTimer = window.setTimeout(async () => {
+          lateHealTimer = null;
+          if (healRunId !== activeRunId) return;
+          for (const item of healSnapshot) {
+            if (healRunId !== activeRunId) return;
+            if (!document.contains(item.el) || userEditedEls.has(item.el)) continue;
+            const actual = normalizeForCompare(item.el.value, item.inputType);
+            const exp = normalizeForCompare(item.expected, item.inputType);
+            if (actual !== exp && (item.inputType === "url" || /linkedin|website|email|name|phone/i.test(item.label))) {
+              await setTextInputSafe(item.el, item.expected);
+            }
+          }
+        }, 2200);
+      }
+
+      // Feature 2.1: Bounded multi-step wizard advance (ONLY if clean step — ZERO failures/gates/skips, NOT review/submit!)
+      const canAdvance =
+        step < maxSteps &&
+        window === window.top &&
+        !stepReadbackFailed &&
+        !userSkippedPreview &&
+        failed.length === stepFailedStart &&
+        unmatchedRequired.length === stepUnmatchedStart &&
+        humanGates.length === stepGatesStart &&
+        pendingAiSkipped.length === stepPendingAiStart &&
+        !isReviewOrSubmitStep(root);
+
+      if (!canAdvance) break;
+      const nextBtn = findSafeNextButton(root);
+      if (!nextBtn) break;
+
+      if (lateHealTimer) {
+        clearTimeout(lateHealTimer);
+        lateHealTimer = null;
+      }
+      const beforeSig = domStepSignature(root);
       renderHud({
         ref,
         status: "ok",
-        badge: "PARSING CV",
-        message: "Attached tailored CV PDF. Waiting 2s for ATS resume parser to settle before filling verified fields…",
+        badge: `STEP ${step} → ${step + 1}`,
+        message: `Advancing multi-step form via "${(nextBtn.innerText || nextBtn.textContent || "Next").trim()}" (will stop at Review)…`,
         uploaded,
         opHint,
+        opMatches,
         jccJobUrl,
       });
-      await sleep(2200);
-    }
-
-    // Greenhouse "Enter manually" fallback if cover letter PDF wasn't attached via file input
-    if (!coverUploaded && packet.cover_letter?.text) {
-      const manualCl = queryAllDeep(root, "button, a").find(
-        (b) => isVisible(b) && /enter\s+manually|paste.*cover\s+letter/i.test(b.textContent || "") && /cover/i.test((b.closest(".field, div")?.textContent || "").slice(0, 120))
-      );
-      if (manualCl) {
-        manualCl.click();
-        await sleep(250);
+      nextBtn.click();
+      await sleep(1600);
+      if (myRunId !== activeRunId) return { ok: false, cancelled: true };
+      const afterSig = domStepSignature(getFormRoot(ats));
+      if (afterSig === beforeSig || visitedStepSigs.has(afterSig)) {
+        // Validation error, unchanged step, or loop — stop cleanly so candidate sees what the page flagged
+        break;
       }
-    }
-
-    // STEP 2A: Live DOM AI Pre-Scan for open-ended questions (including "Why <Company>?", client/project essays)
-    const textControls = queryAllDeep(
-      root,
-      'input:not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]), textarea'
-    ).filter(isVisible);
-
-    const openEndedMissing = [];
-    for (const el of textControls) {
-      const label = getFieldLabel(el);
-      const name = el.getAttribute("name") || el.id || "";
-      const tag = el.tagName.toLowerCase();
-      const itype = tag === "textarea" ? "textarea" : (el.getAttribute("type") || "text").toLowerCase();
-      const isCombo =
-        el.getAttribute("role") === "combobox" ||
-        el.getAttribute("aria-autocomplete") === "list" ||
-        /^react-select-/.test(el.id || "");
-      if (!isOpenEndedCandidate(label, itype, isCombo)) continue;
-      const curPlan = resolveFieldPlan(label, name, itype, packet);
-      const hasStrongAnswer = Boolean(
-        curPlan &&
-          curPlan.value &&
-          (curPlan.source === "job_answer" || curPlan.source === "ai_draft" || String(curPlan.source || "").startsWith("fact:"))
-      );
-      if (!hasStrongAnswer) {
-        openEndedMissing.push({ label: cleanLabel(label), type: itype, required: isFieldRequired(el) });
-      }
-    }
-
-    if (openEndedMissing.length && serverUrl) {
-      renderHud({
-        ref,
-        status: "ok",
-        badge: "AI DRAFTING",
-        message: `Pre-scanning ${openEndedMissing.length} open-ended question${openEndedMissing.length === 1 ? "" : "s"} with grounded AI from your CV…`,
-        uploaded,
-        opHint,
-        jccJobUrl,
-      });
-      const aiRes = await sendBg({
-        type: "DRAFT_OPEN_QUESTIONS",
-        ref,
-        serverUrl,
-        questions: openEndedMissing,
-      });
-      if (aiRes && aiRes.ok && aiRes.result) {
-        if (aiRes.result.packet) {
-          Object.assign(packet, aiRes.result.packet);
-        } else if (Array.isArray(aiRes.result.answers)) {
-          packet.job_answers = aiRes.result.answers;
-        }
-      }
-    }
-
-    // STEP 2B: Fill text, email, tel, url, number, textarea, and React-Select comboboxes
-    for (const el of textControls) {
-      const label = getFieldLabel(el);
-      const name = el.getAttribute("name") || el.id || "";
-      const tag = el.tagName.toLowerCase();
-      const itype = tag === "textarea" ? "textarea" : (el.getAttribute("type") || "text").toLowerCase();
-      const required = isFieldRequired(el);
-      const isCombo =
-        el.getAttribute("role") === "combobox" ||
-        el.getAttribute("aria-autocomplete") === "list" ||
-        /^react-select-/.test(el.id || "");
-
-      const plan = resolveFieldPlan(label, name, itype, packet);
-      if (plan.action === "upload") continue;
-      if (plan.action === "skip_voluntary") {
-        skipped.push({ label: label || name, reason: "skip_voluntary" });
-        continue;
-      }
-      if (plan.action === "human_consent") {
-        highlightGate(el, "#f59e0b", "Human consent / compliance required");
-        humanGates.push({ kind: "consent", label: label || name });
-        continue;
-      }
-      if (plan.action === "ask_human") {
-        if (required && !String(el.value || "").trim()) {
-          highlightGate(el, "#a78bfa", "Missing confirmed fact");
-          unmatchedRequired.push({ label: label || name, name, type: itype });
-        } else {
-          skipped.push({ label: label || name, reason: "ask_human_optional" });
-        }
-        continue;
-      }
-      const cleanVal = sanitizeFieldValue(plan.value, label, name);
-      if (!cleanVal) {
-        if (required && !String(el.value || "").trim()) {
-          highlightGate(el, "#a78bfa", "Missing confirmed fact");
-          unmatchedRequired.push({ label: label || name, name, type: itype });
-        } else {
-          skipped.push({ label: label || name, reason: "unmatched_optional" });
-        }
-        continue;
-      }
-      const ruleHit = violatesRules(cleanVal, packet.rules);
-      if (ruleHit) {
-        highlightGate(el, "#ff4d6d", "Blocked by standing profile rule: " + ruleHit);
-        failed.push({ label: label || name, error: "Blocked by profile rule: " + ruleHit });
-        continue;
-      }
-
-      if (isCombo) {
-        const res = await fillCombobox(el, cleanVal);
-        if (res.ok) {
-          filled.push({ label: label || name, source: plan.source, method: res.method, value: res.selected });
-        } else {
-          highlightGate(el, "#ff4d6d", res.error);
-          failed.push({ label: label || name, error: res.error });
-        }
-      } else {
-        const res = await setTextInputSafe(el, cleanVal);
-        if (res.ok) {
-          filled.push({ label: label || name, source: plan.source, method: res.method, ai_drafted: Boolean(plan.ai_drafted || plan.source === "ai_draft") });
-          filledElements.push({ el, expected: cleanVal, inputType: itype, label: label || name });
-          if (plan.ai_drafted || plan.source === "ai_draft") {
-            highlightGate(el, "#38bdf8", "AI drafted from your CV — review before Submit");
-          }
-        } else {
-          highlightGate(el, "#ff4d6d", res.error);
-          failed.push({ label: label || name, error: res.error });
-        }
-      }
-    }
-
-    // STEP 3: Native <select> dropdowns
-    const selects = queryAllDeep(root, "select").filter(isVisible);
-    for (const sel of selects) {
-      const label = getFieldLabel(sel);
-      const name = sel.getAttribute("name") || sel.id || "";
-      const required = isFieldRequired(sel);
-      const plan = resolveFieldPlan(label, name, "select", packet);
-      if (plan.action === "upload") continue;
-      if (plan.action === "skip_voluntary") {
-        skipped.push({ label: label || name, reason: "skip_voluntary" });
-        continue;
-      }
-      if (plan.action === "human_consent") {
-        highlightGate(sel, "#f59e0b", "Human consent required");
-        humanGates.push({ kind: "consent", label: label || name });
-        continue;
-      }
-      if (plan.action === "ask_human") {
-        if (required && !sel.value) unmatchedRequired.push({ label: label || name, name, type: "select" });
-        continue;
-      }
-      if (!plan.value) {
-        if (required && !sel.value) unmatchedRequired.push({ label: label || name, name, type: "select" });
-        continue;
-      }
-      const opts = Array.from(sel.options).map((o) => ({ label: o.text.trim(), value: o.value }));
-      const hit = matchOption(plan.value, opts);
-      if (hit) {
-        sel.value = hit.value;
-        sel.dispatchEvent(new Event("input", { bubbles: true }));
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-        filled.push({ label: label || name, source: plan.source, method: "select", value: hit.label });
-      } else if (required) {
-        highlightGate(sel, "#ff4d6d", "Dropdown option did not match cleanly");
-        failed.push({ label: label || name, error: `No option matched '${plan.value}'` });
-      }
-    }
-
-    // STEP 4: Workday / ARIA listbox buttons
-    const listboxBtns = queryAllDeep(root, 'button[aria-haspopup="listbox"]').filter(isVisible);
-    for (const btn of listboxBtns) {
-      const label = getFieldLabel(btn);
-      const name = btn.getAttribute("data-automation-id") || btn.id || "";
-      const required = isFieldRequired(btn);
-      const plan = resolveFieldPlan(label, name, "select", packet);
-      if (plan.action === "upload" || plan.action === "skip_voluntary") continue;
-      if (plan.action === "human_consent") {
-        highlightGate(btn, "#f59e0b", "Human consent required");
-        humanGates.push({ kind: "consent", label: label || name });
-        continue;
-      }
-      if (plan.action === "ask_human") {
-        if (required && /select\s+one/i.test(btn.textContent || "")) {
-          unmatchedRequired.push({ label: label || name, name, type: "listbox" });
-        }
-        continue;
-      }
-      if (!plan.value) {
-        if (required && /select\s+one/i.test(btn.textContent || "")) {
-          unmatchedRequired.push({ label: label || name, name, type: "listbox" });
-        }
-        continue;
-      }
-      const res = await fillAriaListboxButton(btn, plan.value);
-      if (res.ok) filled.push({ label: label || name, source: plan.source, method: res.method, value: res.selected });
-      else if (required) failed.push({ label: label || name, error: res.error });
-    }
-
-    // STEP 5: Radio groups & Ashby Yes/No button groups (NEVER consent or EEO)
-    const radioGroups = new Map();
-    for (const r of queryAllDeep(root, 'input[type="radio"]')) {
-      const gname = r.getAttribute("name") || getFieldLabel(r);
-      if (!gname) continue;
-      if (!radioGroups.has(gname)) radioGroups.set(gname, []);
-      radioGroups.get(gname).push(r);
-    }
-    for (const [gname, radios] of radioGroups.entries()) {
-      const wrap = radios[0].closest("fieldset, .field, .application-question, .ashby-application-form-field-entry, [role='radiogroup']");
-      const qLabel = cleanLabel(
-        wrap?.querySelector("legend, .ashby-application-form-question-title, label")?.textContent || gname
-      );
-      const plan = resolveFieldPlan(qLabel, gname, "radio", packet);
-      if (plan.action === "upload" || plan.action === "skip_voluntary") continue;
-      if (plan.action === "human_consent") {
-        if (wrap) highlightGate(wrap, "#f59e0b", "Human consent required");
-        humanGates.push({ kind: "consent", label: qLabel });
-        continue;
-      }
-      if (plan.action === "ask_human") {
-        if (radios.some(isFieldRequired) && !radios.some((r) => r.checked)) {
-          unmatchedRequired.push({ label: qLabel, name: gname, type: "radio" });
-        }
-        continue;
-      }
-      if (!plan.value) {
-        if (radios.some(isFieldRequired) && !radios.some((r) => r.checked)) {
-          unmatchedRequired.push({ label: qLabel, name: gname, type: "radio" });
-        }
-        continue;
-      }
-      const opts = radios.map((r) => ({ label: getFieldLabel(r) || r.value, value: r.value, el: r }));
-      const hit = matchOption(plan.value, opts);
-      if (hit && hit.el) {
-        hit.el.click();
-        hit.el.dispatchEvent(new Event("change", { bubbles: true }));
-        filled.push({ label: qLabel, source: plan.source, method: "radio", value: hit.label });
-      } else if (radios.some(isFieldRequired)) {
-        failed.push({ label: qLabel, error: `No radio matched '${plan.value}'` });
-      }
-    }
-
-    // Ashby Yes/No button toggles
-    for (const entry of queryAllDeep(root, ".ashby-application-form-field-entry")) {
-      const btns = Array.from(entry.querySelectorAll('button[type="button"]')).filter(isVisible);
-      if (btns.length !== 2) continue;
-      const texts = btns.map((b) => norm(b.textContent));
-      if (!(texts.includes("yes") && texts.includes("no"))) continue;
-      const qLabel = cleanLabel(entry.querySelector(".ashby-application-form-question-title, label")?.textContent || "");
-      const plan = resolveFieldPlan(qLabel, "", "boolean", packet);
-      if (plan.action === "upload" || plan.action === "skip_voluntary") continue;
-      if (plan.action === "human_consent") {
-        highlightGate(entry, "#f59e0b", "Human consent required");
-        humanGates.push({ kind: "consent", label: qLabel });
-        continue;
-      }
-      if (plan.action === "ask_human") {
-        if (entry.querySelector('[class*="_required_"]')) unmatchedRequired.push({ label: qLabel, type: "boolean" });
-        continue;
-      }
-      if (!plan.value) {
-        if (entry.querySelector('[class*="_required_"]')) unmatchedRequired.push({ label: qLabel, type: "boolean" });
-        continue;
-      }
-      const wantYes = /^(yes|true|i am|authorized)/i.test(String(plan.value));
-      const wantNo = /^(no|false|never|none|not)/i.test(String(plan.value));
-      const targetBtn = wantYes ? btns[texts.indexOf("yes")] : wantNo ? btns[texts.indexOf("no")] : null;
-      if (targetBtn) {
-        targetBtn.click();
-        filled.push({ label: qLabel, source: plan.source, method: "ashby_toggle", value: wantYes ? "Yes" : "No" });
-      }
-    }
-
-    // STEP 6: Highlight human consent checkboxes (NEVER check them!)
-    for (const cb of queryAllDeep(root, 'input[type="checkbox"]').filter(isVisible)) {
-      const label = getFieldLabel(cb);
-      const name = cb.getAttribute("name") || cb.id || "";
-      if (CONSENT_RE.test(label) || CONSENT_RE.test(name)) {
-        highlightGate(cb.closest("label") || cb, "#f59e0b", "Consent checkbox — candidate must review & check");
-        humanGates.push({ kind: "consent", label: label || name });
-      }
-    }
-
-    // STEP 7: Final full-form readback audit + auto-heal if slow ATS resume parser overwrote LinkedIn/Website!
-    await sleep(300);
-    for (const item of filledElements) {
-      const actual = normalizeForCompare(item.el.value, item.inputType);
-      const exp = normalizeForCompare(item.expected, item.inputType);
-      if (actual !== exp) {
-        // Retry once cleanly in case an async resume parser overwrote our verified field
-        const retry = await setTextInputSafe(item.el, item.expected);
-        if (!retry.ok) {
-          highlightGate(item.el, "#ff4d6d", "Field reverted after blur");
-          failed.push({ label: item.label, error: "Reverted after blur on final readback audit" });
-        }
-      }
-    }
-    // Schedule a background late-parser guard (+2.2s) so slow Greenhouse resume parsers can never clobber LinkedIn/Website!
-    if (resumeUploaded && filledElements.length) {
-      window.setTimeout(async () => {
-        for (const item of filledElements) {
-          if (!document.contains(item.el)) continue;
-          const actual = normalizeForCompare(item.el.value, item.inputType);
-          const exp = normalizeForCompare(item.expected, item.inputType);
-          if (actual !== exp && (item.inputType === "url" || /linkedin|website|email|name|phone/i.test(item.label))) {
-            await setTextInputSafe(item.el, item.expected);
-          }
-        }
-      }, 2200);
     }
 
     // Highlight Submit button visually (NEVER click it!)
-    const submitBtn = queryAllDeep(root, 'button[type="submit"], input[type="submit"], button[data-automation-id="bottom-navigation-submit-button"]')
-      .find((b) => isVisible(b) && /submit|apply/i.test(b.textContent || b.value || ""));
+    const finalRoot = getFormRoot(ats);
+    const submitBtn = queryAllDeep(finalRoot, 'button[type="submit"], input[type="submit"], button[data-automation-id="bottom-navigation-submit-button"]')
+      .find((b) => isVisible(b) && !isExcludedChromeEl(b) && /submit|apply/i.test(b.textContent || b.value || ""));
     if (submitBtn) {
       highlightGate(submitBtn, "#00f0b5", "Review form carefully, then YOU click Submit");
+    }
+
+    // Check if an empty top frame actually hosts a live embedded ATS iframe (don't overwrite the iframe's passing fill report!)
+    const hasEmbeddedAtsFrame =
+      window === window.top &&
+      !filled.length &&
+      !uploaded.length &&
+      !failed.length &&
+      !unmatchedRequired.length &&
+      queryAllDeep(document, "iframe").some((fr) => {
+        const src = String(fr.getAttribute("src") || "").toLowerCase();
+        return KNOWN_ATS_EMBED_DOMAINS.some((d) => src.includes(d));
+      });
+    if (hasEmbeddedAtsFrame) {
+      renderHud({
+        ref,
+        status: "ok",
+        badge: "IFRAME FORM",
+        opHint,
+        opMatches,
+        message: "Embedded ATS application iframe detected — autofill runs directly inside the ATS frame.",
+        jccJobUrl,
+      });
+      return { ok: true, delegated_to_iframe: true, ats };
     }
 
     const reasons = [];
     failed.forEach((f) => reasons.push(`${f.label}: ${f.error}`));
     unmatchedRequired.forEach((u) => reasons.push(`Missing required: ${u.label}`));
+    pendingAiSkipped.forEach((q) => reasons.push(`Unapproved AI draft left blank: ${q}`));
     if (!filled.length && !uploaded.length) {
       reasons.push("No fillable form controls found on this page (may be a redirect landing page, iframe, or unsupported SPA).");
     }
@@ -1214,29 +1803,32 @@
     const report = {
       ok,
       ats,
+      wizard_steps: wizardStepsWalked,
       url: window.location.href,
       filled,
       uploaded,
       failed,
       skipped,
       unmatched_required: unmatchedRequired,
+      pending_ai_skipped: pendingAiSkipped,
       blockers: [],
       human_gates: humanGates,
       submitted: false,
     };
 
-    // Report loudly back to JCC server (skip empty non-form subframes so top frame/active form frame reports cleanly)
-    if (window === window.top || filled.length > 0 || uploaded.length > 0 || failed.length > 0) {
+    if (window === window.top || filled.length > 0 || uploaded.length > 0 || failed.length > 0 || unmatchedRequired.length > 0 || pendingAiSkipped.length > 0) {
       await sendBg({ type: "REPORT_FILL_OUTCOME", ref, serverUrl, report });
     }
 
+    const stepSummary = wizardStepsWalked > 1 ? ` · Steps: ${wizardStepsWalked}` : "";
     renderHud({
       ref,
       status: ok ? (humanGates.length ? "warn" : "ok") : "error",
       badge: ok ? "READY TO SUBMIT" : "HAND FILL NEEDED",
       opHint,
+      opMatches,
       uploaded,
-      summary: `ATS: ${ats} · Filled & verified: ${filled.length} · Attached: ${uploaded.length} · Failed: ${failed.length} · Unmatched req: ${unmatchedRequired.length}. STOPPED BEFORE SUBMIT.`,
+      summary: `ATS: ${ats}${stepSummary} · Filled & verified: ${filled.length} · Attached: ${uploaded.length} · Failed: ${failed.length} · Unmatched req: ${unmatchedRequired.length}. STOPPED BEFORE SUBMIT.`,
       reasons,
       humanGates,
       unmatched: unmatchedRequired,

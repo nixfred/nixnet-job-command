@@ -17,7 +17,7 @@ import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
-import { safeUrl, STATUSES, useJobs, usePolicy } from "@/lib/api"
+import { firstSafeUrl, STATUSES, useJobs, usePolicy } from "@/lib/api"
 import { isPaused, isStarred, isStretch, jobHref, jobMatches } from "@/lib/jobs"
 import type { Job } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -35,10 +35,12 @@ const SORTS = [
 // start at "All", so a filter left over from an earlier visit can never hide a role you are looking for.
 // The queue's "Open all in Jobs" writes the same key.
 const STORE = "jobsFilter"
+const VALID_SORTS = new Set<string>(SORTS.map(([k]) => k))
 function loadSaved() {
   try {
     const o = JSON.parse(localStorage.getItem(STORE) || "{}")
-    return { q: String(o.q || ""), sort: String(o.sort || "rank") }
+    const s = String(o.sort || "rank")
+    return { q: String(o.q || ""), sort: VALID_SORTS.has(s) ? s : "rank" }
   } catch {
     return { q: "", sort: "rank" }
   }
@@ -75,7 +77,7 @@ function Filter({
 
 function JobRow({ job, paused }: { job: Job; paused: boolean }) {
   const toApply = job.status === "To apply"
-  const extUrl = safeUrl(job.apply_url || job.posting_url)
+  const extUrl = firstSafeUrl(job.apply_url, job.posting_url)
   return (
     <div className="grid grid-cols-[88px_1fr] items-center gap-x-3.5 gap-y-2 border-b px-4 py-3 last:border-b-0 hover:bg-accent/40 md:grid-cols-[88px_1fr_auto]">
       <div className="flex items-center gap-1.5">
@@ -160,13 +162,25 @@ function JobsPage() {
       (mode === ALL ||
         (mode === "hand_fill"
           ? Boolean(j.hand_fill_needed || j.fill_mode === "hand_fill")
-          : (j.fill_mode || "needs_prep") === mode)) &&
+          : mode === "ready"
+            ? Boolean((j.blocker_tags || []).includes("ready"))
+            : mode === "missing_fact"
+              ? Boolean((j.blocker_tags || []).includes("missing_fact") || (j.missing_facts_count ?? 0) > 0 || (j.pending_ai_reviews ?? 0) > 0)
+              : mode === "consent_waiting"
+                ? Boolean((j.blocker_tags || []).includes("consent_waiting") || j.has_consent_gates)
+                : mode === "login_1password"
+                  ? Boolean((j.blocker_tags || []).includes("login_1password") || j.needs_login)
+                  : mode === "captcha"
+                    ? Boolean((j.blocker_tags || []).includes("captcha") || j.has_bot_gate)
+                    : mode === "closed_probe"
+                      ? Boolean((j.blocker_tags || []).includes("closed") || j.status === "Closed")
+                      : (j.fill_mode || "needs_prep") === mode)) &&
       jobMatches(j, q)
   )
   if (sort === "fit") list.sort((a, b) => (b.fit_score || 0) - (a.fit_score || 0))
   if (sort === "company") list.sort((a, b) => a.company.localeCompare(b.company))
   if (sort === "comp") list.sort((a, b) => (b.comp_max || 0) - (a.comp_max || 0))
-  if (sort === "updated") list.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+  if (sort === "updated") list.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))
 
   const filtered = status !== ALL || source !== ALL || tier !== ALL || fit !== ALL || mode !== ALL
   const hidden = filtered && q ? all.filter((j) => jobMatches(j, q)).length - list.length : 0
@@ -247,14 +261,19 @@ function JobsPage() {
           ]}
         />
         <Filter
-          label="Autofill mode"
+          label="Blocker / Autofill"
           value={mode}
           onChange={setMode}
           options={[
-            [ALL, "All modes"],
-            ["auto_ready", "Auto-ready"],
-            ["needs_prep", "Needs prep"],
+            [ALL, "All blockers / modes"],
+            ["ready", "Auto-ready"],
+            ["missing_fact", "Missing fact / AI review"],
+            ["consent_waiting", "Consent waiting"],
+            ["login_1password", "Login / 1Password"],
+            ["captcha", "CAPTCHA / bot gate"],
             ["hand_fill", "Hand fill needed"],
+            ["needs_prep", "Needs prep"],
+            ["closed_probe", "Closed / gone"],
           ]}
         />
         <Filter label="Source" value={source} onChange={setSource} options={[[ALL, "All sources"], ...sources.map((s) => [s, s] as const)]} />

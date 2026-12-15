@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "app"))
@@ -46,6 +46,191 @@ import profile_rules as PR  # noqa: E402
 
 OTHER_UPLOAD_RE = re.compile(r"\b(transcript|portfolio|work\s+sample|writing\s+sample|photo|headshot|certificate|reference|additional\s+doc)\b", re.I)
 CLOSED_RE = re.compile(r"no longer accepting applications|this job (is|has) (expired|closed)|position has been filled|job not found", re.I)
+
+# Feature 2.1: Bounded multi-step wizard walker allowlist/denylist (NEVER clicks Submit/Apply/Send/Consent/Login!)
+MAX_WIZARD_STEPS = 6
+NEXT_STEP_ALLOW_RE = re.compile(
+    r"^(next|continue|save\s+and\s+continue|save\s*&\s*continue|proceed|review|review\s+application|next\s+step|continue\s+to\s+next\s+step)(\s*[>→▸])?$",
+    re.I,
+)
+NEVER_CLICK_DENY_RE = re.compile(
+    r"\b(submit|apply|send|complete|confirm|finish|accept|agree|acknowledge|consent|authorize|certify|withdraw|decline|reject|sign\s+in|log\s+in|create\s+account|register)\b|place\s+application",
+    re.I,
+)
+KNOWN_ATS_EMBED_DOMAINS = (
+    "greenhouse.io", "ashbyhq.com", "lever.co", "workable.com", "myworkdayjobs.com",
+    "icims.com", "smartrecruiters.com", "bamboohr.com", "dover.com", "recruitee.com",
+    "jobvite.com", "breezy.hr", "pinpointhq.com", "applytojob.com", "rippling.com",
+    "taleo.net", "ultipro.com", "paylocity.com", "paycomonline.net", "dayforcehcm.com",
+)
+
+
+def _reg_base(host):
+    parts = [p for p in str(host or "").lower().split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = ".".join(parts[-2:])
+    if re.match(r"^(co|com|org|net|gov|edu)\.[a-z]{2}$", last_two) and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+def is_allowed_frame_url(frame_url, top_url):
+    """Subframe safety guard: allow only same-registrable-domain or known ATS embed iframes (never about:blank/srcdoc)."""
+    u = str(frame_url or "").strip()
+    if not u or u in ("about:blank", "about:srcdoc"):
+        return False
+    p = urlparse(u)
+    if p.scheme not in ("http", "https"):
+        return False
+    fh = (p.hostname or "").lower()
+    if not fh:
+        return False
+    if any(fh == d or fh.endswith("." + d) for d in KNOWN_ATS_EMBED_DOMAINS):
+        return True
+    th = (urlparse(str(top_url or "")).hostname or "").lower()
+    return bool(th and (fh == th or _reg_base(fh) == _reg_base(th)))
+
+
+def is_safe_wizard_button(label, meta_blob="", input_type="", is_known_wizard_footer=False, tag_name="button"):
+    """Return True ONLY for bounded Next/Continue buttons, strictly refusing Submit/Apply/Send/Consent/Login."""
+    tag = str(tag_name or "button").lower()
+    itype = str(input_type or "").lower()
+    # Always refuse <input type="submit">; only allow <button type="submit"> inside verified multi-step wizard footers!
+    if tag == "input" and itype == "submit":
+        return False
+    if itype == "submit" and not is_known_wizard_footer:
+        return False
+    clean_lbl = re.sub(r"\s+", " ", str(label or "")).strip()
+    meta = str(meta_blob or "")
+    if NEVER_CLICK_DENY_RE.search(clean_lbl) or NEVER_CLICK_DENY_RE.search(meta):
+        return False
+    return bool(NEXT_STEP_ALLOW_RE.match(clean_lbl))
+
+
+def _allowed_frames(page):
+    return [page.main_frame] + [
+        fr for fr in page.frames
+        if fr != page.main_frame and is_allowed_frame_url(fr.url, page.url)
+    ]
+
+
+def is_review_or_submit_step(page):
+    """Return True if a visible Submit/Send Application button is on screen across Shadow DOM & allowed frames."""
+    js = """() => {
+        const vis = el => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const s = getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 1 && r.height > 1;
+        };
+        const deep = (root, sel) => {
+            const out = [];
+            const walk = n => {
+                if (!n || !n.querySelectorAll) return;
+                try {
+                    out.push(...n.querySelectorAll(sel));
+                    for (const el of n.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+                } catch {}
+            };
+            walk(root);
+            return out;
+        };
+        const btns = deep(document, 'button, input[type="submit"]').filter(vis);
+        return btns.some(b => {
+            if (b.closest('nav, header, footer, [role="navigation"]')) return false;
+            const t = (b.innerText || b.textContent || b.value || '').replace(/\\s+/g, ' ').trim();
+            const aid = (b.getAttribute('data-automation-id') || '').toLowerCase();
+            return /\\b(submit(\\s+application)?|send\\s+application|complete\\s+application|apply\\s+now)\\b/i.test(t) || aid.includes('submit');
+        });
+    }"""
+    try:
+        for fr in _allowed_frames(page):
+            try:
+                if fr.evaluate(js):
+                    return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return True
+
+
+def find_safe_next_button(page):
+    """Find a visible enabled Next/Continue wizard button that passes strict allowlist/denylist."""
+    for fr in _allowed_frames(page):
+        try:
+            locs = fr.locator("button, a[role='button'], input[type='button']")
+            cnt = min(locs.count(), 80)
+            for i in range(cnt):
+                loc = locs.nth(i)
+                try:
+                    if not loc.is_visible() or loc.is_disabled():
+                        continue
+                    info = loc.evaluate("""el => {
+                        if (el.closest('nav, header, footer, [role="navigation"], [id*="cookie" i], [class*="cookie" i], [id*="onetrust" i], [class*="consent-banner" i]')) {
+                            return { excluded: true };
+                        }
+                        const aid = (el.getAttribute('data-automation-id') || '').toLowerCase();
+                        const footer = aid === 'bottom-navigation-next-button' || aid === 'pagefooter-nextbutton' ||
+                            Boolean(el.closest('.jobs-easy-apply-modal, [data-automation-id="bottom-navigation"], [data-automation-id*="pageFooter"]'));
+                        return {
+                            excluded: false,
+                            tag: el.tagName.toLowerCase(),
+                            label: (el.innerText || el.textContent || el.getAttribute('aria-label') || el.value || '').replace(/\\s+/g, ' ').trim(),
+                            meta: [el.textContent||'', el.getAttribute('aria-label')||'', el.getAttribute('title')||'', el.name||'', el.id||'', el.value||'', el.getAttribute('data-automation-id')||''].join(' '),
+                            itype: el.tagName === 'BUTTON' ? (el.type || '') : (el.getAttribute('type') || ''),
+                            footer: footer
+                        };
+                    }""")
+                    if info.get("excluded"):
+                        continue
+                    if is_safe_wizard_button(
+                        info.get("label"),
+                        info.get("meta"),
+                        info.get("itype"),
+                        is_known_wizard_footer=bool(info.get("footer")),
+                        tag_name=info.get("tag") or "button",
+                    ):
+                        return loc, info.get("label") or "Next"
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return None, None
+
+
+def dom_step_signature(page):
+    js = """() => {
+        const vis = el => { const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1; };
+        const deep = (root, sel) => {
+            const out = [];
+            const walk = n => {
+                if (!n || !n.querySelectorAll) return;
+                try {
+                    out.push(...n.querySelectorAll(sel));
+                    for (const el of n.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+                } catch {}
+            };
+            walk(root);
+            return out;
+        };
+        return deep(document, 'input, textarea, select').filter(vis).slice(0, 30)
+            .map(el => el.tagName + ':' + (el.name || el.id || el.getAttribute('aria-label') || '')).join('|');
+    }"""
+    parts = [page.url]
+    try:
+        for fr in _allowed_frames(page):
+            try:
+                s = fr.evaluate(js)
+                if s:
+                    parts.append(s)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return "||".join(parts)
 
 
 def default_server_url():
@@ -82,7 +267,9 @@ def materialize_pdf(base, info, cache_dir, fallback_name):
     if local and os.path.isfile(local):
         return local, None
     dl_url = info.get("download_url")
-    fn = os.path.basename(info.get("filename") or fallback_name)
+    fn = os.path.basename(str(info.get("filename") or fallback_name).strip())
+    if not fn or fn in (".", ".."):
+        fn = os.path.basename(str(fallback_name)) or "document.pdf"
     if not dl_url:
         return None, "No PDF download URL available in packet"
     try:
@@ -114,12 +301,13 @@ def _norm_compare(val, itype):
     return re.sub(r"\s+", " ", s).lower()
 
 
-def lookup_field_value(label, name, ftype, packet):
+def lookup_field_value(label, name, ftype, packet, option_texts=None):
     """Resolve a live DOM field using the self-contained server packet (never client-local profile.json!)."""
     clean_lab = AF._clean_label(label)
-    if AF.VOLUNTARY_EEO_RE.search(clean_lab) or AF.VOLUNTARY_EEO_RE.search(name):
+    opt_blob = " ".join(str(x) for x in (option_texts or []) if x)
+    if AF.VOLUNTARY_EEO_RE.search(clean_lab) or AF.VOLUNTARY_EEO_RE.search(name) or (opt_blob and AF.VOLUNTARY_EEO_RE.search(opt_blob)):
         return {"action": "skip_voluntary", "value": "", "source": "policy:voluntary_eeo"}
-    if AF.CONSENT_RE.search(clean_lab) or AF.CONSENT_RE.search(name):
+    if AF.CONSENT_RE.search(clean_lab) or AF.CONSENT_RE.search(name) or (opt_blob and AF.CONSENT_RE.search(opt_blob)):
         return {"action": "human_consent", "value": "", "source": "policy:human_consent"}
 
     n_label = _norm(clean_lab)
@@ -133,21 +321,33 @@ def lookup_field_value(label, name, ftype, packet):
     if ftype == "textarea" and AF.COVER_UPLOAD_RE.search(clean_lab):
         cl_text = ((packet.get("cover_letter") or {}).get("text") or "").strip()
         if cl_text:
-            return {"action": "fill", "value": cl_text, "source": "cover_letter_text"}
+            return {"action": "fill", "value": cl_text, "source": "cover_letter_text", "match_kind": "exact"}
 
-    # Full packet matching: identity -> job_answers -> facts -> answers_lib -> custom_answers
+    # Full packet matching: identity -> unapproved AI gate -> job_answers -> learned -> facts -> answers_lib -> custom_answers
     val, src = AF._identity_match(clean_lab, name, packet.get("identity") or {})
     if val:
-        return {"action": "fill", "value": val, "source": src}
-    val, src, rev = AF._fact_or_library_match(
+        return {"action": "fill", "value": val, "source": src, "match_kind": "identity"}
+    ja_hit = AF._match_job_answer_entry(clean_lab, packet.get("job_answers") or [])
+    if ja_hit and ja_hit.get("ai_drafted") and ja_hit.get("needs_review") and not ja_hit.get("approved"):
+        return {
+            "action": "review_ai_draft",
+            "value": "",
+            "draft_value": str(ja_hit.get("a") or "").strip(),
+            "source": "ai_draft",
+            "match_kind": "ai_draft",
+            "needs_review": True,
+        }
+    val, src, rev, mk = AF._fact_or_library_match_ex(
         clean_lab,
         packet.get("facts") or [],
         packet.get("job_answers") or [],
         packet.get("answers_lib") or [],
         packet.get("custom_answers"),
+        learned_map=packet.get("learned_map") or {},
+        ident=packet.get("identity") or {},
     )
     if val:
-        return {"action": "fill", "value": val, "source": src, "needs_review": rev}
+        return {"action": "fill", "value": val, "source": src, "needs_review": rev, "match_kind": mk or "exact"}
     return {"action": "unmatched", "value": "", "source": "none"}
 
 
@@ -179,7 +379,11 @@ def read_field_label(loc):
             const wrap = el.closest('.ashby-application-form-field-entry, .field, .application-question, .application-field, [data-automation-id^="formField-"], [data-field], .form-group, fieldset');
             if (wrap) {
                 const l = wrap.querySelector('label, .ashby-application-form-question-title, .application-label, legend, [data-automation-id*="label"], h4, .label');
-                if (l && l !== el && clean(l.innerText)) return clean(l.innerText);
+                if (l && l !== el) {
+                    const clone = l.cloneNode(true);
+                    clone.querySelectorAll('input, select, textarea, button').forEach(n => n.remove());
+                    if (clean(clone.textContent)) return clean(clone.textContent);
+                }
             }
             const aid = el.getAttribute('data-automation-id') || wrap?.getAttribute('data-automation-id') || '';
             if (aid) {
@@ -222,22 +426,25 @@ def set_input_three_ways(page, loc, value, is_textarea=False, itype="text"):
 
     want = _norm_compare(val, itype)
 
-    # Method 1: React native setter + _valueTracker reset + InputEvent + blur
+    # Method 1: Wipe prefilled text first, then React native setter + _valueTracker reset + standard Event('input') + blur
     try:
         loc.scroll_into_view_if_needed(timeout=2000)
         loc.evaluate(
             """(el, v) => {
-                el.focus();
                 const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                 const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
-                    el._valueTracker.setValue('__njc__' + Math.random());
-                }
-                if (setter) setter.call(el, v); else el.value = v;
-                try { el.dispatchEvent(new InputEvent('input', {bubbles: true, cancelable: true, data: v, inputType: 'insertText'})); }
-                catch { el.dispatchEvent(new Event('input', {bubbles: true})); }
-                el.dispatchEvent(new Event('change', {bubbles: true}));
-                el.dispatchEvent(new Event('blur', {bubbles: true}));
+                const apply = (txt) => {
+                    el.focus();
+                    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+                        el._valueTracker.setValue('__njc__' + Math.random());
+                    }
+                    if (setter) setter.call(el, txt); else el.value = txt;
+                    el.dispatchEvent(new Event('input', {bubbles: true, cancelable: true}));
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                    el.dispatchEvent(new Event('blur', {bubbles: true}));
+                };
+                if (el.value) apply('');
+                apply(v);
             }""",
             val,
         )
@@ -276,25 +483,39 @@ def set_input_three_ways(page, loc, value, is_textarea=False, itype="text"):
 
 
 def fill_combobox(frame, loc, value):
-    """Fill React-Select / ARIA combobox by opening menu, typing query, and clicking matching option."""
+    """Fill React-Select / ARIA combobox: check open options BEFORE typing, store index as `idx` (never `value`)."""
     try:
         loc.scroll_into_view_if_needed(timeout=2000)
         loc.click(timeout=2000)
+        loc.press("ArrowDown")
+        time.sleep(0.22)
+
+        def _scan_opts():
+            opt_locs = frame.locator('[role="option"], [class*="-option"], ul[role="listbox"] li')
+            found = []
+            for i in range(min(opt_locs.count(), 40)):
+                ol = opt_locs.nth(i)
+                try:
+                    if ol.is_visible():
+                        found.append({"label": (ol.inner_text() or "").strip(), "value": "", "idx": i})
+                except Exception:
+                    continue
+            return opt_locs, found
+
+        opt_locs, opts = _scan_opts()
+        hit = AF._match_option(value, opts)
+        if hit and "idx" in hit:
+            opt_locs.nth(int(hit["idx"])).click(timeout=2000)
+            time.sleep(0.12)
+            return True, "combobox"
+
         loc.fill(str(value), timeout=2000)
         loc.press("ArrowDown")
         time.sleep(0.35)
-        opt_locs = frame.locator('[role="option"], [class*="-option"], ul[role="listbox"] li')
-        opts = []
-        for i in range(min(opt_locs.count(), 40)):
-            ol = opt_locs.nth(i)
-            try:
-                if ol.is_visible():
-                    opts.append({"label": (ol.inner_text() or "").strip(), "value": str(i)})
-            except Exception:
-                continue
+        opt_locs, opts = _scan_opts()
         hit = AF._match_option(value, opts)
-        if hit:
-            opt_locs.nth(int(hit["value"])).click(timeout=2000)
+        if hit and "idx" in hit:
+            opt_locs.nth(int(hit["idx"])).click(timeout=2000)
             time.sleep(0.12)
             return True, "combobox"
         loc.press("Escape")
@@ -303,15 +524,45 @@ def fill_combobox(frame, loc, value):
         return False, str(e)
 
 
+def fill_aria_listbox(frame, loc, value):
+    """Fill Workday / ARIA button[aria-haspopup='listbox'] dropdown."""
+    try:
+        loc.scroll_into_view_if_needed(timeout=2000)
+        loc.click(timeout=2000)
+        time.sleep(0.3)
+        opt_locs = frame.locator('ul[role="listbox"] [role="option"], [data-automation-id="promptOption"], [role="listbox"] li')
+        opts = []
+        for i in range(min(opt_locs.count(), 60)):
+            ol = opt_locs.nth(i)
+            try:
+                if ol.is_visible():
+                    opts.append({"label": (ol.inner_text() or "").strip(), "value": "", "idx": i})
+            except Exception:
+                continue
+        hit = AF._match_option(value, opts)
+        if hit and "idx" in hit:
+            opt_locs.nth(int(hit["idx"])).click(timeout=2000)
+            time.sleep(0.12)
+            return True, "aria_listbox"
+        frame.locator("body").press("Escape")
+        return False, "no_listbox_option_match"
+    except Exception as e:
+        return False, str(e)
+
+
 def check_page_blockers(page):
-    """Detect REAL visible blocking CAPTCHA challenges, login walls, or expired postings (ignoring passive v3 footers)."""
+    """Detect REAL visible blocking CAPTCHA challenges, login walls (including email-first), or expired postings."""
     blockers = []
-    # Check visible interactive challenge iframes (bframe / hCaptcha challenge / Turnstile challenge)
     for fr in page.frames:
         u = (fr.url or "").lower()
         if any(k in u for k in ("recaptcha/api2/bframe", "recaptcha/enterprise/bframe", "hcaptcha.com/captcha", "challenges.cloudflare.com/cdn-cgi")):
             try:
                 fe = fr.frame_element()
+                if not fe.is_visible():
+                    continue
+                op = fe.evaluate("el => getComputedStyle(el).opacity")
+                if str(op) == "0":
+                    continue
                 box = fe.bounding_box()
                 if box and box["width"] >= 150 and box["height"] >= 60:
                     blockers.append({"kind": "captcha", "detail": "Visible anti-bot challenge (%s)" % u[:80]})
@@ -324,25 +575,37 @@ def check_page_blockers(page):
     m = CLOSED_RE.search(txt)
     if m:
         blockers.append({"kind": "closed", "detail": "Posting appears closed (%s)" % m.group(0)})
-    # Login wall: visible password input with no visible file upload or application name fields
+    # Login wall: visible password input OR email-first sign-in gate (no file upload / app name fields)
     has_pw = False
     has_form = False
-    for fr in page.frames:
+    visible_text_inputs = 0
+    for fr in _allowed_frames(page):
         try:
-            if fr.locator('input[type="password"]').count() > 0:
-                for i in range(fr.locator('input[type="password"]').count()):
-                    if fr.locator('input[type="password"]').nth(i).is_visible():
-                        has_pw = True
+            pws = fr.locator('input[type="password"]')
+            for i in range(min(pws.count(), 10)):
+                if pws.nth(i).is_visible():
+                    has_pw = True
             if fr.locator('input[type="file"]').count() > 0:
                 has_form = True
+            if fr.locator('input[name*="first"], input[id*="first_name"], input[name="_systemfield_name"]').count() > 0:
+                has_form = True
+            tins = fr.locator('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
+            for i in range(min(tins.count(), 10)):
+                if tins.nth(i).is_visible():
+                    visible_text_inputs += 1
         except Exception:
             continue
-    if has_pw and not has_form:
+    looks_email_login = (
+        not has_form
+        and 0 < visible_text_inputs <= 2
+        and bool(re.search(r"\b(sign\s+in|log\s+in|create\s+(?:an?\s+)?account|returning\s+candidate|enter\s+your\s+email\s+to\s+(?:sign\s+in|continue)|workday\s+account)\b", txt, re.I))
+    )
+    if (has_pw and not has_form) or looks_email_login:
         blockers.append({"kind": "login", "detail": "Portal sign-in required — use 1Password on your client to sign in first."})
     return blockers
 
 
-def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prepare_first=True):
+def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prepare_first=True, max_steps=MAX_WIZARD_STEPS):
     if prepare_first and not dry_run:
         api_call(base, "/api/jobs/%s/prepare" % ref, method="POST", body={
             "crawl": True, "tailor": True, "cover_letter": True, "render_pdf": True, "force_answers": False, "reveal": False,
@@ -354,12 +617,13 @@ def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prep
         if packet.get("company_paused"):
             return {"ref": ref, "ok": False, "error": "Company is paused by apply cap or skip list (pass --force to override)"}
 
-    url = packet.get("apply_url") or packet.get("posting_url")
-    if not url:
-        return {"ref": ref, "ok": False, "error": "Job has no apply_url"}
+    url = str(packet.get("apply_url") or packet.get("posting_url") or "").strip()
+    if not url or urlparse(url).scheme not in ("http", "https"):
+        return {"ref": ref, "ok": False, "error": "Job has no valid http(s) apply_url"}
 
     resume_pdf, res_err = materialize_pdf(base, packet.get("resume"), cache_dir, "%s_Resume.pdf" % ref)
-    cover_pdf, cl_err = materialize_pdf(base, packet.get("cover_letter"), cache_dir, "%s_CoverLetter.pdf" % ref)
+    cover_info = packet.get("cover_letter") or {}
+    cover_pdf, cl_err = materialize_pdf(base, cover_info, cache_dir, "%s_CoverLetter.pdf" % ref)
     rules = packet.get("rules") or []
 
     page = context.new_page()
@@ -382,170 +646,413 @@ def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prep
         except Exception:
             pass
 
-    blockers = check_page_blockers(page)
-    if blockers:
-        rep = {"ok": False, "ats": packet.get("ats"), "url": page.url, "blockers": blockers, "filled": [], "uploaded": [], "failed": [], "unmatched_required": []}
-        if not dry_run:
-            api_call(base, "/api/jobs/%s/fill-report" % ref, method="POST", body=rep)
-        return {"ref": ref, "ok": False, "hand_fill_needed": True, "blockers": blockers, "url": page.url}
-
     filled, skipped, failed, uploaded, unmatched_req, human_gates = [], [], [], [], [], []
-    filled_audit = []
+    unapproved_ai = []
     if res_err:
         failed.append({"label": "Resume PDF fetch", "error": res_err})
+    if cl_err and cover_info.get("download_url"):
+        failed.append({"label": "Cover letter PDF fetch", "error": cl_err})
 
-    # Inspect ALL frames (top page + embedded Greenhouse/iCIMS/Ashby/Lever iframes!)
-    frames = [page.main_frame] + [fr for fr in page.frames if fr != page.main_frame]
-
-    # STEP 1: Upload Resume PDF + Cover Letter PDF FIRST!
     resume_done = False
     cover_done = False
-    for fr in frames:
-        try:
-            file_inputs = fr.locator("input[type='file']")
-            cnt = file_inputs.count()
-        except Exception:
-            continue
-        for i in range(cnt):
-            loc = file_inputs.nth(i)
-            label = read_field_label(loc)
-            name = loc.get_attribute("name") or ""
-            combo = (label + " " + name).strip()
-            if AF.COVER_UPLOAD_RE.search(combo):
-                if cover_pdf and not cover_done and not dry_run:
+    wizard_steps_walked = 0
+    step_limit = max(1, min(int(max_steps or 1), MAX_WIZARD_STEPS))
+    visited_sigs = set()
+
+    for step in range(1, step_limit + 1):
+        wizard_steps_walked = step
+        visited_sigs.add(dom_step_signature(page))
+        blockers = check_page_blockers(page)
+        if blockers:
+            rep = {
+                "ok": False, "ats": packet.get("ats"), "wizard_steps": wizard_steps_walked, "url": page.url,
+                "blockers": blockers, "filled": filled, "uploaded": uploaded, "failed": failed,
+                "unmatched_required": unmatched_req, "human_gates": human_gates,
+            }
+            if not dry_run:
+                api_call(base, "/api/jobs/%s/fill-report" % ref, method="POST", body=rep)
+            return {"ref": ref, "ok": False, "hand_fill_needed": True, "wizard_steps": wizard_steps_walked, "blockers": blockers, "url": page.url}
+
+        step_failed_start = len(failed)
+        step_unmatched_start = len(unmatched_req)
+        step_gates_start = len(human_gates)
+        step_ai_start = len(unapproved_ai)
+        filled_audit = []
+
+        # Inspect main frame + allowed ATS embed / same-site iframes ONLY (never third-party chat/analytics!)
+        frames = [page.main_frame] + [
+            fr for fr in page.frames
+            if fr != page.main_frame and is_allowed_frame_url(fr.url, page.url)
+        ]
+
+        # STEP 1: Upload Resume PDF + Cover Letter PDF FIRST!
+        resume_this_step = False
+        for fr in frames:
+            try:
+                file_inputs = fr.locator("input[type='file']")
+                cnt = file_inputs.count()
+            except Exception:
+                continue
+            for i in range(cnt):
+                loc = file_inputs.nth(i)
+                label = read_field_label(loc)
+                name = loc.get_attribute("name") or ""
+                combo = (label + " " + name).strip()
+                if AF.COVER_UPLOAD_RE.search(combo):
+                    if cover_pdf and not cover_done and not dry_run:
+                        try:
+                            loc.set_input_files(cover_pdf)
+                            cover_done = True
+                            uploaded.append({"label": label or "Cover Letter", "file": os.path.basename(cover_pdf)})
+                        except Exception as e:
+                            failed.append({"label": label or "Cover Letter", "error": str(e)})
+                    continue
+                if OTHER_UPLOAD_RE.search(combo) and not AF.RESUME_UPLOAD_RE.search(combo):
+                    skipped.append({"label": label or name, "reason": "other_document_upload"})
+                    continue
+                if resume_pdf and not resume_done and not dry_run:
                     try:
-                        loc.set_input_files(cover_pdf)
-                        cover_done = True
-                        uploaded.append({"label": label or "Cover Letter", "file": os.path.basename(cover_pdf)})
+                        loc.set_input_files(resume_pdf)
+                        resume_done = True
+                        resume_this_step = True
+                        uploaded.append({"label": label or "Resume", "file": os.path.basename(resume_pdf)})
                     except Exception as e:
-                        failed.append({"label": label or "Cover Letter", "error": str(e)})
-                continue
-            if OTHER_UPLOAD_RE.search(combo) and not AF.RESUME_UPLOAD_RE.search(combo):
-                skipped.append({"label": label or name, "reason": "other_document_upload"})
-                continue
-            if resume_pdf and not resume_done and not dry_run:
-                try:
-                    loc.set_input_files(resume_pdf)
-                    resume_done = True
-                    uploaded.append({"label": label or "Resume", "file": os.path.basename(resume_pdf)})
-                except Exception as e:
-                    failed.append({"label": label or "Resume", "error": str(e)})
+                        failed.append({"label": label or "Resume", "error": str(e)})
 
-    if resume_done:
-        # Let async ATS resume parser finish before filling verified fields
-        time.sleep(2.5)
+        if resume_this_step:
+            # Let async ATS resume parser finish before filling verified fields
+            time.sleep(2.5)
 
-    # STEP 2: Fill controls across all frames
-    for fr in frames:
-        try:
-            controls = fr.locator("input:not([type='hidden']):not([type='file']):not([type='submit']):not([type='button']):not([type='checkbox']):not([type='radio']):not([type='password']), textarea")
-            cnt = controls.count()
-        except Exception:
-            continue
-        for i in range(cnt):
-            loc = controls.nth(i)
+        # STEP 2: Fill controls across allowed frames
+        for fr in frames:
             try:
-                if not loc.is_visible():
-                    continue
+                controls = fr.locator("input:not([type='hidden']):not([type='file']):not([type='submit']):not([type='button']):not([type='checkbox']):not([type='radio']):not([type='password']):not([type='search']), textarea")
+                cnt = controls.count()
             except Exception:
                 continue
-            label = read_field_label(loc)
-            name = loc.get_attribute("name") or ""
-            el_id = loc.get_attribute("id") or ""
-            tag = (loc.evaluate("el => el.tagName") or "INPUT").lower()
-            ftype = "textarea" if tag == "textarea" else (loc.get_attribute("type") or "text").lower()
-            is_combo = (loc.get_attribute("role") == "combobox") or (loc.get_attribute("aria-autocomplete") == "list") or el_id.startswith("react-select-")
-            req = is_field_required(loc)
-            plan = lookup_field_value(label, name, ftype, packet)
-            act = plan.get("action")
-
-            if act == "skip_voluntary":
-                skipped.append({"label": label or name, "reason": act})
-                continue
-            if act == "human_consent":
-                human_gates.append({"kind": "consent", "label": label or name})
-                continue
-            if act not in ("fill", "select") or not (plan.get("value") or "").strip():
+            for i in range(cnt):
+                loc = controls.nth(i)
                 try:
-                    cur_v = (loc.input_value(timeout=500) or "").strip()
+                    if not loc.is_visible():
+                        continue
                 except Exception:
-                    cur_v = ""
-                if req and not cur_v:
-                    unmatched_req.append({"label": label or name, "name": name, "type": ftype})
-                else:
-                    skipped.append({"label": label or name, "reason": "unmatched_optional"})
-                continue
-
-            hits = PR.check(plan["value"], rules)
-            if hits:
-                failed.append({"label": label or name, "error": "Blocked by profile rule: %s" % hits[0]["phrase"]})
-                continue
-            if dry_run:
-                filled.append({"label": label or name, "source": plan.get("source"), "method": "dry_run"})
-                continue
-
-            if is_combo:
-                ok, method = fill_combobox(fr, loc, plan["value"])
-            else:
-                ok, method = set_input_three_ways(page, loc, plan["value"], is_textarea=(tag == "textarea"), itype=ftype)
-                if ok:
-                    filled_audit.append((loc, plan["value"], ftype, label or name))
-            if ok:
-                filled.append({"label": label or name, "source": plan.get("source"), "method": method})
-            else:
-                failed.append({"label": label or name, "source": plan.get("source"), "error": method})
-
-        # Native <select>
-        try:
-            selects = fr.locator("select")
-            scnt = selects.count()
-        except Exception:
-            scnt = 0
-        for i in range(scnt):
-            loc = selects.nth(i)
-            try:
-                if not loc.is_visible():
                     continue
-            except Exception:
-                continue
-            label = read_field_label(loc)
-            name = loc.get_attribute("name") or ""
-            req = is_field_required(loc)
-            plan = lookup_field_value(label, name, "select", packet)
-            if plan.get("action") == "skip_voluntary":
-                skipped.append({"label": label or name, "reason": "skip_voluntary"})
-                continue
-            if plan.get("action") == "human_consent":
-                human_gates.append({"kind": "consent", "label": label or name})
-                continue
-            if not plan.get("value"):
-                if req:
-                    unmatched_req.append({"label": label or name, "name": name, "type": "select"})
-                continue
-            if dry_run:
-                filled.append({"label": label or name, "source": plan.get("source"), "method": "dry_run_select"})
-                continue
-            try:
-                opts = loc.evaluate("el => [...el.options].map(o => ({label: o.text.trim(), value: o.value}))")
-                match = AF._match_option(plan["value"], opts)
-                if match:
-                    loc.select_option(value=match["value"])
-                    filled.append({"label": label or name, "source": plan.get("source"), "method": "select"})
-                elif req:
-                    failed.append({"label": label or name, "error": "No select option matched '%s'" % plan["value"]})
-            except Exception as e:
-                failed.append({"label": label or name, "error": str(e)})
+                label = read_field_label(loc)
+                name = loc.get_attribute("name") or ""
+                el_id = loc.get_attribute("id") or ""
+                tag = (loc.evaluate("el => el.tagName") or "INPUT").lower()
+                ftype = "textarea" if tag == "textarea" else (loc.get_attribute("type") or "text").lower()
+                is_combo = (loc.get_attribute("role") == "combobox") or (loc.get_attribute("aria-autocomplete") == "list") or el_id.startswith("react-select-")
+                req = is_field_required(loc)
+                plan = lookup_field_value(label, name, ftype, packet)
+                act = plan.get("action")
 
-    # STEP 3: Final full-form readback audit (catch SPA fields that cleared on blur!)
-    if not dry_run and filled_audit:
-        time.sleep(0.25)
-        for loc, expected, itype, lab in filled_audit:
+                if act in ("upload", "skip_voluntary", "skip_optional"):
+                    skipped.append({"label": label or name, "reason": act})
+                    continue
+                if act == "human_consent":
+                    human_gates.append({"kind": "consent", "label": label or name})
+                    continue
+                if act == "review_ai_draft":
+                    unapproved_ai.append(label or name)
+                    skipped.append({"label": label or name, "reason": "unapproved_ai_draft"})
+                    continue
+                if act == "ask_human" or act not in ("fill", "select") or not (plan.get("value") or "").strip():
+                    try:
+                        cur_v = (loc.input_value(timeout=500) or "").strip()
+                    except Exception:
+                        cur_v = ""
+                    if req and not cur_v:
+                        unmatched_req.append({"label": label or name, "name": name, "type": ftype})
+                    else:
+                        skipped.append({"label": label or name, "reason": "unmatched_optional"})
+                    continue
+
+                hits = PR.check(plan["value"], rules)
+                if hits:
+                    failed.append({"label": label or name, "error": "Blocked by profile rule: %s" % hits[0]["phrase"]})
+                    continue
+                if dry_run:
+                    filled.append({"label": label or name, "source": plan.get("source"), "method": "dry_run"})
+                    continue
+
+                mk = plan.get("match_kind") or "exact"
+                is_flagged = bool(plan.get("needs_review") or mk in ("substring", "fuzzy", "composer"))
+                meta = {"ai_drafted": plan.get("source") == "ai_draft", "flagged": is_flagged, "match_kind": mk}
+                if is_combo:
+                    ok, method = fill_combobox(fr, loc, plan["value"])
+                    if ok:
+                        filled.append({"label": label or name, "source": plan.get("source"), "method": method, "verified": True, **meta})
+                    else:
+                        failed.append({"label": label or name, "source": plan.get("source"), "error": method})
+                else:
+                    ok, method = set_input_three_ways(page, loc, plan["value"], is_textarea=(tag == "textarea"), itype=ftype)
+                    if ok:
+                        entry = {"label": label or name, "source": plan.get("source"), "method": method, "verified": True, **meta}
+                        filled.append(entry)
+                        filled_audit.append((loc, plan["value"], ftype, label or name, entry))
+                    else:
+                        failed.append({"label": label or name, "source": plan.get("source"), "error": method})
+
+            # Native <select>
             try:
-                cur = loc.input_value(timeout=1000)
-                if _norm_compare(cur, itype) != _norm_compare(expected, itype):
-                    failed.append({"label": lab, "error": "Reverted after blur on final readback audit"})
+                selects = fr.locator("select")
+                scnt = selects.count()
+            except Exception:
+                scnt = 0
+            for i in range(scnt):
+                loc = selects.nth(i)
+                try:
+                    if not loc.is_visible():
+                        continue
+                    opts = loc.evaluate("el => [...el.options].map(o => ({label: o.text.trim(), value: o.value}))")
+                except Exception:
+                    continue
+                label = read_field_label(loc)
+                name = loc.get_attribute("name") or ""
+                req = is_field_required(loc)
+                plan = lookup_field_value(label, name, "select", packet, option_texts=[o["label"] for o in opts])
+                act = plan.get("action")
+                if act in ("upload", "skip_voluntary", "skip_optional"):
+                    skipped.append({"label": label or name, "reason": act})
+                    continue
+                if act == "human_consent":
+                    human_gates.append({"kind": "consent", "label": label or name})
+                    continue
+                if act == "review_ai_draft":
+                    unapproved_ai.append(label or name)
+                    continue
+                if act == "ask_human" or not plan.get("value"):
+                    if req:
+                        unmatched_req.append({"label": label or name, "name": name, "type": "select"})
+                    continue
+                hits = PR.check(plan["value"], rules)
+                if hits:
+                    failed.append({"label": label or name, "error": "Blocked by profile rule: %s" % hits[0]["phrase"]})
+                    continue
+                if dry_run:
+                    filled.append({"label": label or name, "source": plan.get("source"), "method": "dry_run_select"})
+                    continue
+                try:
+                    match = AF._match_option(plan["value"], opts)
+                    if match:
+                        loc.select_option(value=match["value"])
+                        mk = plan.get("match_kind") or "exact"
+                        filled.append({"label": label or name, "source": plan.get("source"), "method": "select", "verified": True, "match_kind": mk, "flagged": bool(plan.get("needs_review") or mk in ("substring", "fuzzy"))})
+                    elif req:
+                        failed.append({"label": label or name, "error": "No select option matched '%s'" % plan["value"]})
+                except Exception as e:
+                    failed.append({"label": label or name, "error": str(e)})
+
+            # Workday / ARIA button[aria-haspopup='listbox']
+            try:
+                lbtns = fr.locator("button[aria-haspopup='listbox']")
+                lcnt = min(lbtns.count(), 40)
+            except Exception:
+                lcnt = 0
+            for i in range(lcnt):
+                loc = lbtns.nth(i)
+                try:
+                    if not loc.is_visible():
+                        continue
+                except Exception:
+                    continue
+                label = read_field_label(loc)
+                name = loc.get_attribute("data-automation-id") or loc.get_attribute("id") or ""
+                req = is_field_required(loc)
+                plan = lookup_field_value(label, name, "select", packet)
+                act = plan.get("action")
+                if act in ("upload", "skip_voluntary", "skip_optional"):
+                    skipped.append({"label": label or name, "reason": act})
+                    continue
+                if act == "human_consent":
+                    human_gates.append({"kind": "consent", "label": label or name})
+                    continue
+                if act == "review_ai_draft":
+                    unapproved_ai.append(label or name)
+                    continue
+                if act == "ask_human" or not plan.get("value"):
+                    if req and re.match(r"^(select|choose|--\s*select|\s*)$", (loc.inner_text() or "").strip(), re.I):
+                        unmatched_req.append({"label": label or name, "name": name, "type": "listbox"})
+                    continue
+                hits = PR.check(plan["value"], rules)
+                if hits:
+                    failed.append({"label": label or name, "error": "Blocked by profile rule: %s" % hits[0]["phrase"]})
+                    continue
+                if dry_run:
+                    filled.append({"label": label or name, "source": plan.get("source"), "method": "dry_run_listbox"})
+                    continue
+                ok, method = fill_aria_listbox(fr, loc, plan["value"])
+                if ok:
+                    mk = plan.get("match_kind") or "exact"
+                    filled.append({"label": label or name, "source": plan.get("source"), "method": method, "verified": True, "match_kind": mk, "flagged": bool(plan.get("needs_review") or mk in ("substring", "fuzzy"))})
+                elif req:
+                    failed.append({"label": label or name, "error": method})
+
+            # Native radio groups
+            try:
+                radios_loc = fr.locator("input[type='radio']")
+                rcnt = min(radios_loc.count(), 120)
+                rgroups = {}
+                for i in range(rcnt):
+                    rl = radios_loc.nth(i)
+                    try:
+                        gn = rl.get_attribute("name") or read_field_label(rl)
+                        if not gn:
+                            continue
+                        rgroups.setdefault(gn, []).append(rl)
+                    except Exception:
+                        continue
+                for gn, rlist in rgroups.items():
+                    q_lab = rlist[0].evaluate("""el => {
+                        const w = el.closest('fieldset, .field, .application-question, .ashby-application-form-field-entry, [role="radiogroup"]');
+                        const l = w && w.querySelector('legend, .ashby-application-form-question-title, label');
+                        return l ? (l.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                    }""") or gn
+                    opts = []
+                    for idx_r, rl in enumerate(rlist):
+                        opts.append({"label": read_field_label(rl) or (rl.get_attribute("value") or ""), "value": rl.get_attribute("value") or "", "idx": idx_r})
+                    req = any(is_field_required(rl) for rl in rlist)
+                    plan = lookup_field_value(q_lab, gn, "radio", packet, option_texts=[o["label"] for o in opts])
+                    act = plan.get("action")
+                    if act in ("upload", "skip_voluntary", "skip_optional"):
+                        skipped.append({"label": q_lab, "reason": act})
+                        continue
+                    if act == "human_consent":
+                        human_gates.append({"kind": "consent", "label": q_lab})
+                        continue
+                    if act == "review_ai_draft":
+                        unapproved_ai.append(q_lab)
+                        continue
+                    if act == "ask_human" or not plan.get("value"):
+                        if req and not any(rl.is_checked() for rl in rlist):
+                            unmatched_req.append({"label": q_lab, "name": gn, "type": "radio"})
+                        continue
+                    hits = PR.check(plan["value"], rules)
+                    if hits:
+                        failed.append({"label": q_lab, "error": "Blocked by profile rule: %s" % hits[0]["phrase"]})
+                        continue
+                    if dry_run:
+                        filled.append({"label": q_lab, "source": plan.get("source"), "method": "dry_run_radio"})
+                        continue
+                    hit = AF._match_option(plan["value"], opts)
+                    if hit and "idx" in hit:
+                        rlist[int(hit["idx"])].click(force=True, timeout=2000)
+                        mk = plan.get("match_kind") or "exact"
+                        filled.append({"label": q_lab, "source": plan.get("source"), "method": "radio", "verified": True, "match_kind": mk, "flagged": bool(plan.get("needs_review") or mk in ("substring", "fuzzy"))})
+                    elif req:
+                        failed.append({"label": q_lab, "error": "No radio option matched '%s'" % plan["value"]})
             except Exception:
                 pass
+
+            # Ashby Yes/No toggle buttons
+            try:
+                entries = fr.locator(".ashby-application-form-field-entry")
+                for i in range(min(entries.count(), 40)):
+                    ent = entries.nth(i)
+                    btns = ent.locator("button[type='button']")
+                    if btns.count() != 2:
+                        continue
+                    t0 = AF._norm(btns.nth(0).inner_text() or "")
+                    t1 = AF._norm(btns.nth(1).inner_text() or "")
+                    if {t0, t1} != {"yes", "no"}:
+                        continue
+                    q_lab = ent.evaluate("el => (el.querySelector('.ashby-application-form-question-title, label')?.textContent || '').replace(/\\s+/g, ' ').trim()")
+                    req = bool(ent.locator('[class*="_required_"]').count() > 0)
+                    plan = lookup_field_value(q_lab, "", "boolean", packet)
+                    act = plan.get("action")
+                    if act in ("upload", "skip_voluntary", "skip_optional"):
+                        skipped.append({"label": q_lab, "reason": act})
+                        continue
+                    if act == "human_consent":
+                        human_gates.append({"kind": "consent", "label": q_lab})
+                        continue
+                    if act == "ask_human" or not plan.get("value"):
+                        if req:
+                            unmatched_req.append({"label": q_lab, "name": "", "type": "boolean"})
+                        continue
+                    hits = PR.check(plan["value"], rules)
+                    if hits:
+                        failed.append({"label": q_lab, "error": "Blocked by profile rule: %s" % hits[0]["phrase"]})
+                        continue
+                    val_s = str(plan["value"])
+                    want_yes = bool(re.match(r"^(yes|true|i am|authorized)\b", val_s, re.I))
+                    want_no = bool(re.match(r"^(no|false|never|none|not)\b", val_s, re.I))
+                    target_idx = (0 if t0 == "yes" else 1) if want_yes else ((0 if t0 == "no" else 1) if want_no else None)
+                    if target_idx is not None:
+                        if not dry_run:
+                            btns.nth(target_idx).click(timeout=2000)
+                        mk = plan.get("match_kind") or "exact"
+                        filled.append({"label": q_lab, "source": plan.get("source"), "method": "ashby_toggle", "verified": True, "match_kind": mk, "flagged": bool(plan.get("needs_review") or mk in ("substring", "fuzzy"))})
+                    elif req:
+                        failed.append({"label": q_lab, "error": "Yes/No toggle did not match '%s'" % val_s})
+            except Exception:
+                pass
+
+            # Consent checkboxes (native + sr-only with visible label + ARIA [role='checkbox'] + packet field_plan) — NEVER check!
+            try:
+                cbs = fr.locator("input[type='checkbox'], [role='checkbox']")
+                seen_cb = set()
+                for i in range(min(cbs.count(), 50)):
+                    cb = cbs.nth(i)
+                    vis_or_lbl = cb.is_visible() or bool(cb.evaluate("el => { const l = el.closest('label'); if (!l) return false; const r = l.getBoundingClientRect(); return r.width > 1 && r.height > 1; }"))
+                    if not vis_or_lbl:
+                        continue
+                    clab = read_field_label(cb)
+                    cnm = cb.get_attribute("name") or ""
+                    fp_consent = any(
+                        fp.get("action") == "human_consent" and (
+                            (cnm and fp.get("name") and fp["name"].lower() == cnm.lower())
+                            or (clab and fp.get("label") and _norm(fp["label"]) == _norm(clab))
+                        )
+                        for fp in (packet.get("field_plan") or [])
+                    )
+                    if AF.CONSENT_RE.search(clab) or AF.CONSENT_RE.search(cnm) or fp_consent:
+                        ck = _norm(clab or cnm)
+                        if ck and ck in seen_cb:
+                            continue
+                        if ck:
+                            seen_cb.add(ck)
+                        human_gates.append({"kind": "consent", "label": clab or cnm})
+            except Exception:
+                pass
+
+        # STEP 3: Final full-form readback audit for this step
+        if not dry_run and filled_audit:
+            time.sleep(0.25)
+            for loc, expected, itype, lab, entry in filled_audit:
+                try:
+                    cur = loc.input_value(timeout=1000)
+                    if _norm_compare(cur, itype) != _norm_compare(expected, itype):
+                        entry["verified"] = False
+                        failed.append({"label": lab, "error": "Reverted after blur on final readback audit"})
+                except Exception:
+                    pass
+
+        # STEP 3B: Bounded multi-step wizard advance (ONLY if clean step, 0 gates, NOT review/submit!)
+        can_advance = (
+            not dry_run
+            and step < step_limit
+            and len(failed) == step_failed_start
+            and len(unmatched_req) == step_unmatched_start
+            and len(human_gates) == step_gates_start
+            and len(unapproved_ai) == step_ai_start
+            and not is_review_or_submit_step(page)
+        )
+        if not can_advance:
+            break
+        next_loc, next_label = find_safe_next_button(page)
+        if next_loc is None:
+            break
+        before_sig = dom_step_signature(page)
+        try:
+            next_loc.click(timeout=3000)
+            time.sleep(1.8)
+        except Exception:
+            break
+        after_sig = dom_step_signature(page)
+        if after_sig == before_sig or after_sig in visited_sigs:
+            break
 
     # STEP 4: Screenshot + LOUD fail-closed report back to JCC (NEVER clicks Submit!)
     shot_name = None
@@ -563,16 +1070,21 @@ def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prep
             shot_err = str(e)
             sys.stderr.write("  [%s] screenshot upload warning: %s\n" % (ref, shot_err))
 
+    for q_ai in unapproved_ai:
+        failed.append({"label": q_ai, "error": "Flagged AI draft requires cockpit approval before autofill"})
+
     strict_ok = (not failed) and (not unmatched_req) and (bool(filled) or bool(uploaded))
     report_body = {
         "ok": strict_ok,
         "ats": packet.get("ats"),
+        "wizard_steps": wizard_steps_walked,
         "url": page.url,
         "filled": filled,
         "uploaded": uploaded,
         "failed": failed,
         "skipped": skipped,
         "unmatched_required": unmatched_req,
+        "pending_ai_skipped": unapproved_ai,
         "blockers": [],
         "human_gates": human_gates,
         "screenshot": shot_name,
@@ -584,6 +1096,8 @@ def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prep
             "ref": ref,
             "ok": res_rep.get("ok", strict_ok),
             "hand_fill_needed": res_rep.get("hand_fill_needed", not strict_ok),
+            "wizard_steps": wizard_steps_walked,
+            "learned_count": res_rep.get("learned_count", 0),
             "reasons": res_rep.get("reasons") or [],
             "url": page.url,
             "uploaded": uploaded,
@@ -608,6 +1122,8 @@ def main():
     p.add_argument("--no-prepare", action="store_true", help="skip auto-preparing CV + cover letter PDFs before opening form")
     p.add_argument("--force", action="store_true", help="fill even if status is Applied/Closed or company is paused")
     p.add_argument("--dry-run", action="store_true", help="inspect fields and print fill plan without modifying form inputs")
+    p.add_argument("--max-steps", type=int, default=MAX_WIZARD_STEPS, help="max wizard Next/Continue pages to walk (default %d; stops at Review)" % MAX_WIZARD_STEPS)
+    p.add_argument("--no-wizard", action="store_true", help="disable multi-step Next/Continue advancing (fill single page only)")
     p.add_argument("--keep-open", action="store_true", help="when launching a browser profile, wait until Enter before closing")
     args = p.parse_args()
 
@@ -648,6 +1164,7 @@ def main():
                 res = fill_one_job(
                     context, args.url, ref, args.pdf_cache,
                     dry_run=args.dry_run, force=args.force, prepare_first=not args.no_prepare,
+                    max_steps=1 if args.no_wizard else args.max_steps,
                 )
             except Exception as e:
                 res = {"ref": ref, "ok": False, "hand_fill_needed": True, "error": str(e)}
@@ -659,7 +1176,10 @@ def main():
                 print("  [HAND FILL NEEDED] %s — %s" % (ref, "; ".join(res.get("reasons") or [res.get("error") or "failed"])))
 
         if not args.cdp and (args.keep_open or not args.dry_run):
-            input("\nBrowser tabs are waiting on the review page(s). Read & click Submit yourself, then press Enter to close...")
+            try:
+                input("\nBrowser tabs are waiting on the review page(s). Read & click Submit yourself, then press Enter to close...")
+            except (EOFError, KeyboardInterrupt):
+                pass
             context.close()
 
     hand_fill = [r for r in results if not r.get("ok")]

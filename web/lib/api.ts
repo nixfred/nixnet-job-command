@@ -3,7 +3,24 @@
 import useSWR, { mutate } from "swr"
 import { toast } from "sonner"
 
-import type { ApplicationPacket, FeedbackNote, Job, JobDetail, JobResumeInfo, LibraryAnswer, OnePasswordStatus, Policy, ProfileInfo, Progress, ResumesOverview, Settings, SkillsInfo } from "@/lib/types"
+import type {
+  ApplicationPacket,
+  FeedbackNote,
+  Job,
+  JobDetail,
+  JobOnePasswordInfo,
+  JobResumeInfo,
+  LearnedMappingsInfo,
+  LibraryAnswer,
+  OnePasswordStatus,
+  Policy,
+  ProfileInfo,
+  Progress,
+  QueueTriage,
+  ResumesOverview,
+  Settings,
+  SkillsInfo,
+} from "@/lib/types"
 
 export class ApiError extends Error {
   constructor(
@@ -54,26 +71,53 @@ export function hasAutofillExtension(): boolean {
   return typeof document !== "undefined" && Boolean(document.documentElement.dataset.njcExtension)
 }
 
-export function launchExtensionApply(opts: { ref: string; applyUrl: string; prepareFirst?: boolean }): Promise<{ ok: boolean; error?: string | null }> {
+export function launchExtensionApply(opts: {
+  ref: string
+  applyUrl: string
+  prepareFirst?: boolean
+  singleTab?: boolean
+  forceNew?: boolean
+}): Promise<{ ok: boolean; error?: string | null; activeTabExists?: boolean; activeRef?: string | null }> {
   return new Promise((resolve) => {
     if (typeof window === "undefined" || !hasAutofillExtension()) {
       resolve({ ok: false, error: "Extension not installed in this browser" })
       return
     }
     const requestId = "njc-" + Math.random().toString(36).slice(2)
+    const timeoutMs = opts.prepareFirst ? 60000 : 4000
     const timer = window.setTimeout(() => {
       window.removeEventListener("message", onMsg)
       resolve({ ok: false, error: "Extension did not respond in time" })
-    }, 3000)
+    }, timeoutMs)
     const onMsg = (ev: MessageEvent) => {
-      if (ev.source !== window || !ev.data || ev.data.type !== "NJC_LAUNCH_APPLY_RESULT" || ev.data.requestId !== requestId) return
+      if (
+        ev.source !== window ||
+        ev.origin !== window.location.origin ||
+        !ev.data ||
+        ev.data.type !== "NJC_LAUNCH_APPLY_RESULT" ||
+        ev.data.requestId !== requestId
+      )
+        return
       window.clearTimeout(timer)
       window.removeEventListener("message", onMsg)
-      resolve({ ok: Boolean(ev.data.ok), error: ev.data.error ?? null })
+      resolve({
+        ok: Boolean(ev.data.ok),
+        error: ev.data.error ?? null,
+        activeTabExists: Boolean(ev.data.activeTabExists),
+        activeRef: ev.data.activeRef ?? null,
+      })
     }
     window.addEventListener("message", onMsg)
     window.postMessage(
-      { type: "NJC_LAUNCH_APPLY", requestId, ref: opts.ref, applyUrl: opts.applyUrl, prepareFirst: Boolean(opts.prepareFirst) },
+      {
+        type: "NJC_LAUNCH_APPLY",
+        requestId,
+        ref: opts.ref,
+        applyUrl: opts.applyUrl,
+        prepareFirst: Boolean(opts.prepareFirst),
+        singleTab: Boolean(opts.singleTab),
+        forceNew: Boolean(opts.forceNew),
+      },
       window.location.origin
     )
   })
@@ -86,10 +130,41 @@ export function refreshAll() {
   return mutate((key) => typeof key === "string" && key.startsWith("/api/"))
 }
 
-// Links from job data (agents, emails, imports) only open as web or mail links, never javascript: or data:.
+// Links from job data (agents, emails, imports) only open as valid web or mail links, never javascript: or data:.
 export function safeUrl(u: unknown): string {
   const s = String(u ?? "").trim()
-  return /^(https?:|mailto:)/i.test(s) ? s : "#"
+  if (!s) return "#"
+  try {
+    const parsed = new URL(s)
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.hostname ? s : "#"
+    }
+    if (parsed.protocol === "mailto:") {
+      return parsed.pathname.trim() ? s : "#"
+    }
+    return "#"
+  } catch {
+    return "#"
+  }
+}
+
+export function safeHttpUrl(u: unknown): string {
+  const s = String(u ?? "").trim()
+  if (!s) return "#"
+  try {
+    const parsed = new URL(s)
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname ? s : "#"
+  } catch {
+    return "#"
+  }
+}
+
+export function firstSafeUrl(...urls: unknown[]): string {
+  for (const u of urls) {
+    const clean = safeHttpUrl(u)
+    if (clean !== "#") return clean
+  }
+  return "#"
 }
 
 export const STATUSES = [
@@ -168,7 +243,11 @@ export const useJobResume = (ref: string | null) =>
   useSWR<JobResumeInfo>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/resume" : null, fetcher)
 export const useJobPacket = (ref: string | null) =>
   useSWR<ApplicationPacket>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/packet" : null, fetcher)
+export const useJobOnePassword = (ref: string | null) =>
+  useSWR<JobOnePasswordInfo>(ref ? "/api/jobs/" + encodeURIComponent(ref) + "/onepassword" : null, fetcher)
 export const useOnePasswordStatus = () => useSWR<OnePasswordStatus>("/api/onepassword/status", fetcher)
+export const useQueueTriage = () => useSWR<QueueTriage>("/api/queue/triage", fetcher)
+export const useLearnedMappings = () => useSWR<LearnedMappingsInfo>("/api/learned-mappings", fetcher)
 
 // Display settings with the original UI's fallbacks.
 export function display(s: Stats | undefined) {

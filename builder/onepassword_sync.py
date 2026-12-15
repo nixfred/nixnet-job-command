@@ -118,19 +118,22 @@ def cmd_push(base, vault):
         vals = dict(F)
         if first:
             vals["First name"] = first
+        addr_map = {"street": vals.get("Address"), "city": vals.get("City"), "state": vals.get("State"), "zip": vals.get("ZIP"), "country": vals.get("Country")}
         for f in t.get("fields") or []:
             fid = f.get("id")
             for lab, key in builtin.items():
                 if key == fid and vals.get(lab):
                     f["value"] = vals[lab]
-            if fid == "address":
+            if fid in addr_map and addr_map[fid]:
+                f["value"] = addr_map[fid]
+            elif fid == "address":
                 f["value"] = ", ".join(p for p in (vals.get("Address"), vals.get("City"), vals.get("State"), vals.get("ZIP")) if p)
         t.setdefault("sections", []).append({"id": "jobs", "label": "Job applications"})
         skip = set(builtin) | {"First name", "Address", "City", "State", "ZIP", "Country"}
         n = 0
         for item in fields_list:
             lab, v = item.get("label") or "", (item.get("value") or "").strip()
-            if not lab or not v or lab in skip or OP.SECRET_LABEL_RE.search(lab) or "eeo" in (item.get("section") or "").lower():
+            if not lab or not v or lab in skip or OP.is_secret_field(item) or "eeo" in (item.get("section") or "").lower():
                 continue
             t["fields"].append({"id": "njc_%d" % n, "label": lab, "type": "URL" if v.startswith("http") else "STRING", "value": v, "section": {"id": "jobs"}})
             n += 1
@@ -152,24 +155,16 @@ def cmd_check_login(base, ref, vault=None):
     job = api_call(base, "/api/jobs/" + ref)
     url = job.get("apply_url") or job.get("posting_url") or ""
     company = job.get("company") or ""
-    op_bin = OP.find_op_binary()
-    if not op_bin:
-        raise SystemExit("1Password CLI (`op`) not installed on this client.")
-    args = [op_bin, "item", "list", "--categories", "Login", "--format", "json"]
-    if vault:
-        args += ["--vault", vault]
-    p = subprocess.run(args, capture_output=True, text=True, timeout=30)
-    if p.returncode != 0:
-        raise SystemExit("op item list failed: %s" % (p.stderr or p.stdout).strip()[:240])
-    rows = json.loads(p.stdout or "[]")
-    co_low = company.split(" (")[0].strip().lower()
-    matches = []
-    for r in rows:
-        title = str(r.get("title") or "")
-        urls = [str(u.get("href") or "") for u in (r.get("urls") or []) if isinstance(u, dict)]
-        if (co_low and co_low in title.lower()) or any(co_low and co_low.replace(" ", "") in u.lower() for u in urls):
-            matches.append({"title": title, "vault": (r.get("vault") or {}).get("name"), "urls": urls[:2]})
-    print(json.dumps({"ref": ref, "company": company, "apply_url": url, "matching_logins": matches[:10]}, indent=2))
+    res = OP.find_portal_logins(url, company=company, vault_name=vault, allow_desktop=True)
+    if res.get("error") and not res.get("available"):
+        raise SystemExit("1Password login check failed: %s" % res["error"])
+    print(json.dumps({
+        "ref": ref,
+        "company": company,
+        "apply_url": url,
+        "matching_logins": res.get("matches") or [],
+        "error": res.get("error"),
+    }, indent=2))
 
 
 def default_vault():

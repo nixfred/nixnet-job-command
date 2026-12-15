@@ -22,6 +22,7 @@ from __future__ import annotations
 import html
 from html.parser import HTMLParser
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -30,6 +31,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, quote, urljoin, urlparse
@@ -101,8 +103,17 @@ def _is_public_ip(ip_str):
             server_ip, client_ip = ip.teredo
             if not _is_public_ip(str(server_ip)) or not _is_public_ip(str(client_ip)):
                 return False
-    # Reject loopback, RFC1918, link-local, Carrier-Grade NAT (100.64.0.0/10 = Tailscale!), multicast, reserved.
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+    # Reject loopback, RFC1918, link-local, site-local (fec0::/10), non-global, Carrier-Grade NAT (100.64.0.0/10 = Tailscale!), multicast, reserved.
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or getattr(ip, "is_site_local", False)
+        or not getattr(ip, "is_global", True)
+    ):
         return False
     if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"):
         return False
@@ -113,7 +124,11 @@ def _is_public_ip(ip_str):
 
 def _resolve_public_url(url, allowed_hosts=None):
     """Resolve and verify a public http(s) URL, returning (ok, err, validated_sockaddrs)."""
-    u = urlparse(str(url or "").strip())
+    try:
+        u = urlparse(str(url or "").strip())
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError as e:
+        return False, "Malformed URL or port: %s" % e, []
     if u.scheme not in ("http", "https") or not u.hostname:
         return False, "Only public http(s) URLs are allowed", []
     host = u.hostname.lower()
@@ -121,7 +136,6 @@ def _resolve_public_url(url, allowed_hosts=None):
         return False, "Host %r is outside the allowed ATS API domains" % host, []
     if host in ("localhost",) or host.endswith((".local", ".internal", ".ts.net")):
         return False, "Local or tailnet host %r is not allowed" % host, []
-    port = u.port or (443 if u.scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as e:
@@ -205,7 +219,14 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         class _Conn(http.client.HTTPSConnection):
             def connect(self):
                 raw_sock = _connect_pinned(self.host, self.port, self.timeout, self.source_address, pmap, ahosts)
-                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+                try:
+                    self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+                except Exception:
+                    try:
+                        raw_sock.close()
+                    except Exception:
+                        pass
+                    raise
 
         return self.do_open(_Conn, req, context=ctx)
 
@@ -216,6 +237,21 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.allowed_hosts = allowed_hosts
         self.pinned_map = pinned_map if pinned_map is not None else {}
         self.hops = []
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Cap redirect body drain so hostile 3xx responses cannot OOM the server before redirect!
+        if fp is not None:
+            try:
+                fp.read(65536)
+            except Exception:
+                pass
+            try:
+                fp.close()
+            except Exception:
+                pass
+        return super().http_error_302(req, io.BytesIO(b""), code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if len(self.hops) >= 8:
@@ -245,6 +281,7 @@ def _http_request(url, method="GET", data=None, headers=None, timeout=15, allowe
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     redir = _SafeRedirectHandler(pinned_map=pinned_map, allowed_hosts=allowed_hosts)
     opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         _PinnedHTTPHandler(pinned_map, allowed_hosts=allowed_hosts),
         _PinnedHTTPSHandler(pinned_map, allowed_hosts=allowed_hosts),
         redir,
@@ -1153,21 +1190,23 @@ def probe_dom_with_chromium(url, timeout=16):
     chrome = _find_headless_chromium()
     if not chrome:
         return None
-    cmd = [
-        chrome,
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-extensions",
-        "--virtual-time-budget=4500",
-        "--dump-dom",
-        url,
-    ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 200:
-            return proc.stdout[:2 * 1024 * 1024]
+        with tempfile.TemporaryDirectory(prefix="njc-probe-") as tmpdir:
+            cmd = [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-extensions",
+                "--user-data-dir=" + tmpdir,
+                "--virtual-time-budget=4500",
+                "--dump-dom",
+                url,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 200:
+                return proc.stdout[:2 * 1024 * 1024]
     except Exception:
         return None
     return None
@@ -1344,8 +1383,17 @@ def probe_application_form(url, company=None, role=None, location="", timeout=15
     for m in re.finditer(r"https?://jobs(?:\.eu)?\.lever\.co/[A-Za-z0-9._\-]+/[A-Za-z0-9\-]+", html_text):
         embed_urls.append(m.group(0))
 
+    seen_embeds = set()
+    uniq_embeds = []
     for cand in embed_urls:
-        if cand != raw_url and parse_ats_url(cand, company=company):
+        if cand and cand != raw_url and cand not in seen_embeds:
+            seen_embeds.add(cand)
+            uniq_embeds.append(cand)
+            if len(uniq_embeds) >= 5:
+                break
+
+    for cand in uniq_embeds:
+        if parse_ats_url(cand, company=company):
             nested = fetch_posting(cand, company=company, timeout=timeout)
             if nested.get("supported") and nested.get("live") is True:
                 nqs = nested.get("questions") or []

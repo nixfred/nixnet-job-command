@@ -8,6 +8,12 @@ export interface Answer {
   a: string
   required?: boolean
   needs_review?: Flag
+  approved?: boolean
+  approved_at?: string
+  ai_drafted?: boolean
+  ai_model?: string
+  grounding_issues?: string[]
+  review_note?: string
   screening?: boolean
   note?: string
   id?: string
@@ -120,6 +126,12 @@ export interface Job {
   hand_fill_needed?: boolean
   hand_fill_reason?: string | null
   fill_mode?: "auto_ready" | "needs_prep" | "needs_answers" | "hand_fill" | string
+  blocker_tags?: string[]
+  missing_facts_count?: number
+  pending_ai_reviews?: number
+  has_consent_gates?: boolean
+  needs_login?: boolean
+  has_bot_gate?: boolean
   updated_at?: string
   search?: string
 }
@@ -435,12 +447,14 @@ export interface ApplicationPacket {
   field_plan?: PacketFieldPlan[]
   missing_facts: MissingFact[]
   missing_artifacts?: MissingArtifact[]
+  pending_ai_reviews?: { label: string; q: string; issues: string[] }[]
   human_gates: { kind: string; label: string; reason: string }[]
   rule_warnings: { label: string; hits: { phrase?: string; rule?: string }[] }[]
   form_probe?: FormProbe | null
   last_fill_report?: FillReport | null
   hand_fill_needed?: boolean
   hand_fill_reasons?: string[]
+  blocker_tags?: string[]
   fill_mode?: string
   readiness: {
     score: number
@@ -452,9 +466,85 @@ export interface ApplicationPacket {
     resolved_required: number
     total_required: number
     missing_count: number
+    pending_ai_reviews?: number
     rule_warnings: number
     ready_for_autofill: boolean
   }
+}
+
+export interface PortalLoginMatch {
+  id?: string
+  title: string
+  vault?: string
+  urls?: string[]
+  op_hint?: string
+}
+
+export interface JobOnePasswordInfo {
+  ref: string
+  vault: string
+  name_mode?: string
+  identity?: string
+  portal_domain?: string
+  needs_login?: boolean
+  portal_logins?: {
+    available: boolean
+    portal_domain?: string
+    matches: PortalLoginMatch[]
+    reason?: string
+  }
+  op_status?: {
+    installed: boolean
+    mode: string
+    headless_ready: boolean
+    version?: string | null
+  }
+  client_sync_command?: string
+  check_login_command?: string
+}
+
+export interface QueueTriage {
+  counts: {
+    ready: number
+    missing_fact: number
+    consent_waiting: number
+    login_1password: number
+    captcha: number
+    hand_fill: number
+    needs_prep: number
+    closed: number
+  }
+  shared_missing_facts: {
+    label: string
+    count: number
+    refs: string[]
+    options?: string[]
+    suggested?: string
+  }[]
+  next_ready: {
+    ref: string
+    company: string
+    role: string
+    ats?: string | null
+    fit_score?: number | null
+    apply_url: string
+    posting_url?: string
+    has_consent_gates?: boolean
+  }[]
+  learned_mappings_count: number
+}
+
+export interface LearnedMappingsInfo {
+  count: number
+  mappings: {
+    key: string
+    label: string
+    target_type: "identity" | "fact" | string
+    target_key: string
+    ats?: string
+    hits?: number
+    updated_at?: string
+  }[]
 }
 
 export interface OnePasswordStatus {

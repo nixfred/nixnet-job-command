@@ -5,6 +5,7 @@ import { CheckCircle2Icon, DownloadIcon, KeyRoundIcon, PuzzleIcon, RefreshCwIcon
 import { toast } from "sonner"
 
 import { PageHeader } from "@/components/app-shell"
+import { confirmDialog } from "@/components/dialogs"
 import { CopyButton } from "@/components/job-bits"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -13,7 +14,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
-import { api, display, hasAutofillExtension, refreshAll, useOnePasswordStatus, useSettings, useStats } from "@/lib/api"
+import { api, display, hasAutofillExtension, refreshAll, useLearnedMappings, useOnePasswordStatus, useSettings, useStats } from "@/lib/api"
 
 type IdentityField = { label: string; value: string; section?: string }
 
@@ -23,6 +24,7 @@ export default function Page() {
   const { data: settings, error: settingsErr } = useSettings()
   const { data: stats } = useStats()
   const { data: opStatus } = useOnePasswordStatus()
+  const { data: learned } = useLearnedMappings()
   const d = display(stats)
   const I = settings?.identity ?? { status: "", identities: [], fields: [], steps: [] }
 
@@ -264,6 +266,7 @@ export default function Page() {
                     {draftFields.map((f, i) => (
                       <div key={i} className="grid grid-cols-[1fr_1.4fr] gap-2">
                         <Input
+                          aria-label={`Identity field label ${i + 1}`}
                           value={f.label}
                           placeholder="Label"
                           className="h-8 text-xs"
@@ -272,6 +275,7 @@ export default function Page() {
                           }
                         />
                         <Input
+                          aria-label={`Identity field value ${i + 1}`}
                           value={f.value}
                           placeholder="Value"
                           className="h-8 text-xs"
@@ -320,6 +324,80 @@ export default function Page() {
                       <div className="text-sm text-muted-foreground">{x.use}</div>
                     </div>
                   ))}
+                </CardContent>
+              </Card>
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center justify-between gap-2">
+                    <span>Learned Autofill Label Mappings ({learned?.count ?? 0})</span>
+                    {!!learned?.count && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={!!busy}
+                        onClick={async () => {
+                          const ok = await confirmDialog({
+                            title: "Clear all learned autofill mappings?",
+                            description: `This forgets all ${learned.count} learned label mappings so they will be re-learned cleanly.`,
+                            action: "Clear all",
+                          })
+                          if (!ok) return
+                          setBusy("clear-learned")
+                          try {
+                            await api("/api/learned-mappings/clear", { method: "POST", body: { all: true } })
+                            toast("Cleared all learned label mappings")
+                            await refreshAll()
+                          } catch {
+                          } finally {
+                            setBusy(null)
+                          }
+                        }}
+                      >
+                        Clear all
+                      </Button>
+                    )}
+                  </CardTitle>
+                  <CardDescription>
+                    Auto-learned from verified deterministic fills (identity &amp; confirmed facts only; never consent, EEO, or AI drafts).
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="max-h-56 overflow-y-auto text-xs">
+                  {learned?.mappings?.length ? (
+                    <div className="flex flex-col gap-1.5">
+                      {learned.mappings.map((m) => (
+                        <div key={m.key} className="flex items-center justify-between gap-2 rounded border bg-card/60 px-2 py-1">
+                          <div className="min-w-0 truncate">
+                            <span className="font-medium text-foreground">{m.label}</span>
+                            <span className="mx-1.5 text-muted-foreground">→</span>
+                            <code className="font-mono text-mint">
+                              {m.target_type}:{m.target_key}
+                            </code>
+                            {m.hits ? <span className="ml-1.5 text-muted-foreground">({m.hits}x)</span> : null}
+                          </div>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={!!busy}
+                            aria-label={`Remove learned mapping for ${m.label}`}
+                            onClick={async () => {
+                              setBusy("clear-one:" + m.key)
+                              try {
+                                await api("/api/learned-mappings/clear", { method: "POST", body: { key: m.key } })
+                                await refreshAll()
+                              } catch {
+                              } finally {
+                                setBusy(null)
+                              }
+                            }}
+                          >
+                            ✕
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-muted-foreground">None learned yet. Complete a verified autofill run to populate.</p>
+                  )}
                 </CardContent>
               </Card>
               <Card>

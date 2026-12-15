@@ -6,9 +6,132 @@ const STORAGE_KEYS = {
   serverUrl: "njc_server_url",
   pendingApply: "njc_pending_apply",
   tabJobs: "njc_tab_jobs",
+  activeReviewTab: "njc_active_review_tab",
+  extPrefs: "njc_ext_prefs",
 };
 
+const DEFAULT_EXT_PREFS = {
+  previewBeforeTyping: false,
+  wizardAutoAdvance: true,
+};
+
+async function getExtPrefs() {
+  const saved = await chrome.storage.local.get([STORAGE_KEYS.extPrefs]);
+  return Object.assign({}, DEFAULT_EXT_PREFS, saved[STORAGE_KEYS.extPrefs] || {});
+}
+
+async function setExtPrefs(patch) {
+  const cur = await getExtPrefs();
+  const next = Object.assign({}, cur);
+  if (typeof patch?.previewBeforeTyping === "boolean") next.previewBeforeTyping = patch.previewBeforeTyping;
+  if (typeof patch?.wizardAutoAdvance === "boolean") next.wizardAutoAdvance = patch.wizardAutoAdvance;
+  await chrome.storage.local.set({ [STORAGE_KEYS.extPrefs]: next });
+  return next;
+}
+
 const VALID_REF_RE = /^[A-Za-z0-9-]{1,64}$/;
+const KNOWN_ATS_HOST_RE = /(?:^|\.)(greenhouse\.io|ashbyhq\.com|lever\.co|workable\.com|myworkdayjobs\.com|myworkdaysite\.com|icims\.com|smartrecruiters\.com|bamboohr\.com|dover\.com|recruitee\.com|jobvite\.com|breezy\.hr|pinpointhq\.com|applytojob\.com|jazzhr\.com|rippling\.com|taleo\.net|ultipro\.com|paylocity\.com|paycomonline\.net|dayforcehcm\.com|linkedin\.com|indeed\.com|wellfound\.com|welcometothejungle\.com|otta\.com|gem\.com|teamtailor\.com|successfactors\.com)$/i;
+const SENSITIVE_QUERY_PARAM_RE = /^(token|code|state|sig|signature|key|api[_-]?key|auth|password|passwd|secret|session|sid|access[_-]?token|id[_-]?token|nonce|jwt)$/i;
+
+let launchInFlight = false;
+let trackedHostsCache = { base: "", hosts: new Set(), ts: 0 };
+
+function registrableBase(host) {
+  const parts = String(host || "").toLowerCase().split(".").filter(Boolean);
+  if (parts.length <= 2) return parts.join(".");
+  const lastTwo = parts.slice(-2).join(".");
+  if (/^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+function hostOf(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return u.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function hostMatchesJob(tabUrl, applyUrl) {
+  const th = hostOf(tabUrl);
+  if (!th) return false;
+  if (KNOWN_ATS_HOST_RE.test(th)) return true;
+  const ah = hostOf(applyUrl);
+  if (!ah) return true;
+  return th === ah || registrableBase(th) === registrableBase(ah);
+}
+
+function stripSensitiveParams(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    u.hash = "";
+    const keep = [];
+    for (const [k, v] of u.searchParams.entries()) {
+      if (!SENSITIVE_QUERY_PARAM_RE.test(k)) keep.push([k, v]);
+    }
+    u.search = "";
+    for (const [k, v] of keep) u.searchParams.append(k, v);
+    return u.toString();
+  } catch {
+    return "";
+  }
+}
+
+async function getTrackedHosts(base) {
+  if (trackedHostsCache.base === base && Date.now() - trackedHostsCache.ts < 5 * 60 * 1000) {
+    return trackedHostsCache.hosts;
+  }
+  const hosts = new Set();
+  try {
+    const jobs = await apiJson(base, "/api/jobs");
+    if (Array.isArray(jobs)) {
+      for (const j of jobs) {
+        if (!j || typeof j !== "object") continue;
+        for (const u of [j.apply_url, j.posting_url]) {
+          const h = hostOf(u);
+          if (h) {
+            hosts.add(h);
+            hosts.add(registrableBase(h));
+          }
+        }
+      }
+    }
+  } catch {}
+  trackedHostsCache = { base, hosts, ts: Date.now() };
+  return hosts;
+}
+
+async function assertAuthorizedTab(sender, requiredRef = null, allowJccOrigin = false) {
+  if (isPopupSender(sender)) return true;
+  const base = await getServerUrl();
+  const tab = sender && sender.tab;
+  if (!tab || !tab.id) {
+    throw new Error("Unauthorized extension sender");
+  }
+  const tabOrigin = originOf(tab.url);
+  if (allowJccOrigin && tabOrigin && tabOrigin === originOf(base)) {
+    return true;
+  }
+  const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs]);
+  const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
+  const mapped = tabJobs[String(tab.id)];
+  if (!mapped || !mapped.ref || Date.now() - (mapped.ts || 0) > 60 * 60 * 1000) {
+    throw new Error("Tab is not authorized for NixNet Job Command autofill");
+  }
+  if (requiredRef && mapped.ref !== requiredRef) {
+    throw new Error(`Tab is authorized for ${mapped.ref}, not ${requiredRef}`);
+  }
+  if (!mapped.manualPopup && mapped.applyUrl && !hostMatchesJob(tab.url, mapped.applyUrl)) {
+    delete tabJobs[String(tab.id)];
+    await chrome.storage.local.set({ [STORAGE_KEYS.tabJobs]: tabJobs });
+    throw new Error("Tab navigated away from authorized job domain");
+  }
+  return true;
+}
 
 function isHttpUrl(raw) {
   try {
@@ -128,30 +251,28 @@ async function fetchPdfBase64(base, path) {
   };
 }
 
-async function resolveTabJob(tabId, pageUrl, tabUrl) {
+async function resolveTabJob(tabId, pageUrl, tabUrl, allowLookup = false) {
   const base = await getServerUrl();
   const topUrl = tabUrl || pageUrl || "";
   const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs, STORAGE_KEYS.pendingApply]);
   const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
   const mapped = tabJobs[String(tabId)];
   if (mapped && mapped.ref && Date.now() - (mapped.ts || 0) < 30 * 60 * 1000) {
-    return {
-      ref: mapped.ref,
-      serverUrl: base,
-      autoStart: Boolean(mapped.autoStart),
-      source: "tab_handoff",
-      tabUrl: topUrl,
-    };
-  }
-  // Check URL hash (#njc_ref=J-001) on top-level tab URL — NEVER honor njc_server from hash!
-  try {
-    const u = new URL(topUrl);
-    const hashParams = new URLSearchParams((u.hash || "").replace(/^#/, ""));
-    const hrefRef = String(hashParams.get("njc_ref") || "").trim();
-    if (hrefRef && VALID_REF_RE.test(hrefRef)) {
-      return { ref: hrefRef, serverUrl: base, autoStart: true, source: "url_hash", tabUrl: topUrl };
+    if (!mapped.manualPopup && mapped.applyUrl && topUrl && !hostMatchesJob(topUrl, mapped.applyUrl)) {
+      delete tabJobs[String(tabId)];
+      await chrome.storage.local.set({ [STORAGE_KEYS.tabJobs]: tabJobs });
+    } else {
+      const canAutoTop = Boolean(mapped.autoStart && !mapped.topClaimed);
+      const canAutoSub = Boolean(mapped.autoStart && Date.now() < (mapped.autoStartUntil || 0));
+      return {
+        ref: mapped.ref,
+        serverUrl: base,
+        autoStart: allowLookup ? canAutoTop : canAutoSub,
+        source: "tab_handoff",
+        tabUrl: topUrl,
+      };
     }
-  } catch {}
+  }
   // Check recent pendingApply handoff ONLY for the exact tab created by LAUNCH_APPLY
   const pend = store[STORAGE_KEYS.pendingApply];
   if (
@@ -160,20 +281,41 @@ async function resolveTabJob(tabId, pageUrl, tabUrl) {
     pend.tabId &&
     tabId &&
     Number(pend.tabId) === Number(tabId) &&
-    Date.now() - (pend.ts || 0) < 90 * 1000
+    Date.now() - (pend.ts || 0) < 90 * 1000 &&
+    (!pend.applyUrl || !topUrl || hostMatchesJob(topUrl, pend.applyUrl))
   ) {
-    return { ref: pend.ref, serverUrl: base, autoStart: true, source: "recent_handoff", tabUrl: topUrl };
+    return { ref: pend.ref, serverUrl: base, autoStart: true, source: "recent_handoff", tabUrl: topUrl, applyUrl: pend.applyUrl || "" };
   }
-  // Fallback: ask saved JCC /api/lookup by top-level tab URL
-  try {
-    const cleanUrl = String(topUrl || "").split("#")[0];
-    if (cleanUrl && isHttpUrl(cleanUrl) && originOf(cleanUrl) !== originOf(base)) {
-      const lu = await apiJson(base, "/api/lookup?url=" + encodeURIComponent(cleanUrl));
-      if (lu && lu.tracked && lu.match && lu.match.ref) {
-        return { ref: lu.match.ref, serverUrl: base, autoStart: false, source: "url_lookup", tabUrl: topUrl };
+  // Fallback: ask saved JCC /api/lookup ONLY for top-frame visits on known ATS hosts or tracked job domains
+  // (never leak arbitrary browsing history or sensitive query params to /api/lookup!)
+  if (allowLookup) {
+    try {
+      const cleanUrl = stripSensitiveParams(topUrl);
+      const topHost = hostOf(cleanUrl);
+      if (cleanUrl && topHost && originOf(cleanUrl) !== originOf(base)) {
+        const trackedHosts = KNOWN_ATS_HOST_RE.test(topHost) ? null : await getTrackedHosts(base);
+        const hostEligible =
+          KNOWN_ATS_HOST_RE.test(topHost) ||
+          (trackedHosts && (trackedHosts.has(topHost) || trackedHosts.has(registrableBase(topHost))));
+        if (hostEligible) {
+          const lu = await apiJson(base, "/api/lookup?url=" + encodeURIComponent(cleanUrl));
+          if (lu && lu.tracked && lu.match && lu.match.ref) {
+            if (tabId) {
+              tabJobs[String(tabId)] = {
+                ref: lu.match.ref,
+                serverUrl: base,
+                applyUrl: lu.match.apply_url || lu.match.posting_url || cleanUrl,
+                autoStart: false,
+                ts: Date.now(),
+              };
+              await chrome.storage.local.set({ [STORAGE_KEYS.tabJobs]: tabJobs });
+            }
+            return { ref: lu.match.ref, serverUrl: base, autoStart: false, source: "url_lookup", tabUrl: topUrl };
+          }
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
   return null;
 }
 
@@ -184,10 +326,45 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
+      if (msg.type === "CHECK_JCC_ORIGIN") {
+        const base = await getServerUrl();
+        const senderOrigin = sender && sender.tab ? originOf(sender.tab.url) : "";
+        sendResponse({ ok: true, isJccOrigin: Boolean(senderOrigin && senderOrigin === originOf(base)) });
+        return;
+      }
+
       if (msg.type === "GET_CONFIG") {
+        if (!isPopupSender(sender)) {
+          throw new Error("GET_CONFIG is restricted to the extension popup");
+        }
         const serverUrl = await getServerUrl();
         const cfg = await loadDefaultConfig();
         sendResponse({ ok: true, serverUrl, config: cfg });
+        return;
+      }
+
+      if (msg.type === "AUTHORIZE_TAB_JOB") {
+        if (!isPopupSender(sender)) {
+          throw new Error("AUTHORIZE_TAB_JOB is restricted to the extension popup");
+        }
+        const tabId = Number(msg.tabId);
+        const ref = String(msg.ref || "").trim();
+        if (!tabId || !ref || !VALID_REF_RE.test(ref)) {
+          throw new Error("Invalid tabId or job ref");
+        }
+        const base = await getServerUrl();
+        const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs]);
+        const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
+        tabJobs[String(tabId)] = {
+          ref,
+          serverUrl: base,
+          applyUrl: String(msg.tabUrl || ""),
+          autoStart: false,
+          manualPopup: true,
+          ts: Date.now(),
+        };
+        await chrome.storage.local.set({ [STORAGE_KEYS.tabJobs]: tabJobs });
+        sendResponse({ ok: true, tabId, ref });
         return;
       }
 
@@ -239,42 +416,100 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!applyUrl || !isHttpUrl(applyUrl)) {
           throw new Error("applyUrl must be an http:// or https:// URL");
         }
-
-        // Optionally ensure CV + Cover Letter PDFs are prepared right before launching
-        if (msg.prepareFirst) {
-          await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/prepare`, "POST", {
-            crawl: true,
-            tailor: true,
-            cover_letter: true,
-            render_pdf: true,
-            ai_answers: true,
-            force_answers: false,
-            reveal: false,
-          });
+        if (launchInFlight) {
+          throw new Error("Another apply tab launch is already in progress. Wait a moment.");
         }
+        launchInFlight = true;
+        try {
+          // Feature 2.5: Single active review tab guard (never tab-bomb when stepping through batch-ready queue!)
+          if (msg.singleTab && !msg.forceNew) {
+            const stPrev = await chrome.storage.local.get([STORAGE_KEYS.activeReviewTab]);
+            const prev = stPrev[STORAGE_KEYS.activeReviewTab];
+            if (prev && prev.tabId) {
+              try {
+                const existingTab = await chrome.tabs.get(prev.tabId);
+                if (existingTab && existingTab.id) {
+                  await chrome.tabs.update(existingTab.id, { active: true });
+                  if (existingTab.windowId) {
+                    await chrome.windows.update(existingTab.windowId, { focused: true }).catch(() => {});
+                  }
+                  sendResponse({
+                    ok: false,
+                    activeTabExists: true,
+                    tabId: existingTab.id,
+                    activeRef: prev.ref || "",
+                    error: `Review tab for ${prev.ref || "another role"} is still open. Review/close it before opening the next one.`,
+                  });
+                  return;
+                }
+              } catch {
+                await chrome.storage.local.remove([STORAGE_KEYS.activeReviewTab]);
+              }
+            }
+          }
 
-        const tab = await chrome.tabs.create({ url: applyUrl, active: true });
-        const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs]);
-        const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
-        tabJobs[String(tab.id)] = { ref, serverUrl: base, applyUrl, autoStart: true, ts: Date.now() };
-        await chrome.storage.local.set({
-          [STORAGE_KEYS.tabJobs]: tabJobs,
-          [STORAGE_KEYS.pendingApply]: { ref, serverUrl: base, applyUrl, tabId: tab.id, ts: Date.now() },
-        });
-        sendResponse({ ok: true, tabId: tab.id, ref });
-        return;
+          // Optionally ensure CV + Cover Letter PDFs are prepared right before launching
+          if (msg.prepareFirst) {
+            await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/prepare`, "POST", {
+              crawl: true,
+              tailor: true,
+              cover_letter: true,
+              render_pdf: true,
+              ai_answers: true,
+              force_answers: false,
+              reveal: false,
+            });
+          }
+
+          const tab = await chrome.tabs.create({ url: applyUrl, active: true });
+          const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs]);
+          const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
+          tabJobs[String(tab.id)] = {
+            ref,
+            serverUrl: base,
+            applyUrl,
+            autoStart: true,
+            topClaimed: false,
+            autoStartUntil: Date.now() + 25 * 1000,
+            ts: Date.now(),
+          };
+          await chrome.storage.local.set({
+            [STORAGE_KEYS.tabJobs]: tabJobs,
+            [STORAGE_KEYS.pendingApply]: { ref, serverUrl: base, applyUrl, tabId: tab.id, ts: Date.now() },
+            [STORAGE_KEYS.activeReviewTab]: { tabId: tab.id, ref, ts: Date.now() },
+          });
+          sendResponse({ ok: true, tabId: tab.id, ref });
+          return;
+        } finally {
+          launchInFlight = false;
+        }
       }
 
       if (msg.type === "RESOLVE_PAGE_JOB") {
-        const tabId = sender.tab ? sender.tab.id : msg.tabId;
-        const tabUrl = (sender.tab && sender.tab.url) || msg.pageUrl || "";
+        const fromPopup = isPopupSender(sender);
+        const tabId = sender.tab ? sender.tab.id : (fromPopup ? msg.tabId : null);
+        const tabUrl = (sender.tab && sender.tab.url) || (fromPopup ? msg.pageUrl : "") || "";
         const pageUrl = msg.pageUrl || tabUrl;
-        const resolved = await resolveTabJob(tabId, pageUrl, tabUrl);
-        // Consume autoStart once the main frame claims it so page reloads don't double-fire unexpectedly
-        if (resolved && resolved.source === "recent_handoff" && msg.claim && tabId) {
+        const allowLookup = Boolean(fromPopup || msg.claim);
+        const resolved = await resolveTabJob(tabId, pageUrl, tabUrl, allowLookup);
+        // Consume top-frame autoStart immediately (so reloads NEVER re-fire), while leaving a brief
+        // 20s window for immediate embedded ATS iframes loaded during that same initial page load.
+        if (resolved && msg.claim && tabId && (resolved.source === "tab_handoff" || resolved.source === "recent_handoff")) {
           const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs]);
           const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
-          tabJobs[String(tabId)] = { ref: resolved.ref, serverUrl: resolved.serverUrl, autoStart: true, ts: Date.now() };
+          const cur = tabJobs[String(tabId)] || {
+            ref: resolved.ref,
+            serverUrl: resolved.serverUrl,
+            applyUrl: resolved.applyUrl || tabUrl,
+            ts: Date.now(),
+          };
+          const nextAutoUntil = resolved.autoStart ? Date.now() + 20 * 1000 : 0;
+          tabJobs[String(tabId)] = Object.assign({}, cur, {
+            autoStart: resolved.autoStart,
+            topClaimed: true,
+            autoStartUntil: nextAutoUntil,
+            ts: Date.now(),
+          });
           await chrome.storage.local.set({ [STORAGE_KEYS.tabJobs]: tabJobs });
           await chrome.storage.local.remove([STORAGE_KEYS.pendingApply]);
         }
@@ -286,6 +521,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const base = await getServerUrl();
         const ref = String(msg.ref || "").trim();
         if (!ref || !VALID_REF_RE.test(ref)) throw new Error("Missing or invalid job ref");
+        await assertAuthorizedTab(sender, ref);
 
         if (msg.prepareIfMissing) {
           const pre = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/packet`);
@@ -342,12 +578,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const base = await getServerUrl();
         const ref = String(msg.ref || "").trim();
         if (!ref || !VALID_REF_RE.test(ref)) throw new Error("Missing or invalid job ref");
+        await assertAuthorizedTab(sender, ref);
         const res = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/fill-report`, "POST", msg.report || {});
         sendResponse({ ok: true, result: res });
         return;
       }
 
       if (msg.type === "SAVE_CONFIRMED_FACT") {
+        await assertAuthorizedTab(sender, null, true);
         const base = await getServerUrl();
         const res = await apiJson(base, "/api/profile/facts", "POST", { q: msg.q, a: msg.a });
         sendResponse({ ok: true, result: res });
@@ -358,12 +596,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const base = await getServerUrl();
         const ref = String(msg.ref || "").trim();
         if (!ref || !VALID_REF_RE.test(ref)) throw new Error("Missing or invalid job ref");
+        await assertAuthorizedTab(sender, ref);
         const res = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/draft-answers`, "POST", {
           questions: Array.isArray(msg.questions) ? msg.questions : [],
           include_why_company: true,
           force: Boolean(msg.force),
         });
         sendResponse({ ok: true, result: res });
+        return;
+      }
+
+      if (msg.type === "SYNC_DOM_QUESTIONS") {
+        const base = await getServerUrl();
+        const ref = String(msg.ref || "").trim();
+        if (!ref || !VALID_REF_RE.test(ref)) throw new Error("Missing or invalid job ref");
+        await assertAuthorizedTab(sender, ref);
+        // Strictly labels & schema metadata ONLY (strip any accidental value/answer keys!)
+        const rawQs = Array.isArray(msg.questions) ? msg.questions : [];
+        const cleanQs = rawQs.slice(0, 120).map((q) => ({
+          label: String((q && q.label) || "").slice(0, 280),
+          name: String((q && q.name) || "").slice(0, 120),
+          type: String((q && q.type) || "input_text").slice(0, 40),
+          required: Boolean(q && q.required),
+          options: Array.isArray(q && q.options)
+            ? q.options.slice(0, 60).map((o) => (typeof o === "string" ? o.slice(0, 160) : String((o && o.label) || "").slice(0, 160))).filter(Boolean)
+            : [],
+        }));
+        const res = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/questions/sync`, "POST", {
+          ats: String(msg.ats || ""),
+          url: String(msg.url || ""),
+          questions: cleanQs,
+        });
+        sendResponse({ ok: true, result: res });
+        return;
+      }
+
+      if (msg.type === "GET_EXT_PREFS") {
+        await assertAuthorizedTab(sender, null, true);
+        const prefs = await getExtPrefs();
+        sendResponse({ ok: true, prefs });
+        return;
+      }
+
+      if (msg.type === "SET_EXT_PREFS") {
+        await assertAuthorizedTab(sender, null, true);
+        const prefs = await setExtPrefs(msg.prefs || {});
+        sendResponse({ ok: true, prefs });
         return;
       }
 
@@ -377,7 +655,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   try {
-    const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs, STORAGE_KEYS.pendingApply]);
+    const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs, STORAGE_KEYS.pendingApply, STORAGE_KEYS.activeReviewTab]);
     const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
     if (tabJobs[String(tabId)]) {
       delete tabJobs[String(tabId)];
@@ -386,6 +664,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     const pend = store[STORAGE_KEYS.pendingApply];
     if (pend && Number(pend.tabId) === Number(tabId)) {
       await chrome.storage.local.remove([STORAGE_KEYS.pendingApply]);
+    }
+    const active = store[STORAGE_KEYS.activeReviewTab];
+    if (active && Number(active.tabId) === Number(tabId)) {
+      await chrome.storage.local.remove([STORAGE_KEYS.activeReviewTab]);
     }
   } catch {}
 });

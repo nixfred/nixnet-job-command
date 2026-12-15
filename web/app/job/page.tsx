@@ -33,8 +33,8 @@ import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { api, ApiError, display, refreshAll, safeUrl, STATUSES, useJob, useJobs, usePolicy, useStats } from "@/lib/api"
-import { gcalLink, isPaused, shortTs } from "@/lib/jobs"
+import { api, ApiError, display, firstSafeUrl, refreshAll, safeHttpUrl, STATUSES, useJob, useJobs, usePolicy, useStats } from "@/lib/api"
+import { gcalLink, isPaused, shortTs, truthy } from "@/lib/jobs"
 import { cn } from "@/lib/utils"
 import type { JobDetail } from "@/lib/types"
 
@@ -67,9 +67,16 @@ function TrackingField({ job, k, label, kind, ph }: { job: JobDetail; k: keyof J
     if (!focusedRef.current) setV(stored)
   }, [stored])
   const save = async () => {
-    focusedRef.current = false
-    if (v === stored) return
-    await patchJob(job.ref, { [k]: kind === "number" ? (v ? +v : null) : v })
+    if (v === stored) {
+      focusedRef.current = false
+      return
+    }
+    try {
+      await patchJob(job.ref, { [k]: kind === "number" ? (v ? +v : null) : v })
+    } catch {
+    } finally {
+      focusedRef.current = false
+    }
   }
   return (
     <Field>
@@ -104,6 +111,7 @@ function TrackingField({ job, k, label, kind, ph }: { job: JobDetail; k: keyof J
 
 function Tracking({ job }: { job: JobDetail }) {
   const receipt = job.gmail_receipt_url || job.receipt_url
+  const calUrl = gcalLink(job)
   return (
     <Card>
       <CardHeader>
@@ -124,10 +132,10 @@ function Tracking({ job }: { job: JobDetail }) {
               </ExternalLink>
             </Button>
           )}
-          {job.interview_at ? (
+          {calUrl ? (
             <>
               <Button asChild variant="outline" className="text-success">
-                <ExternalLink href={gcalLink(job)}>
+                <ExternalLink href={calUrl}>
                   Add to Google Calendar ↗
                 </ExternalLink>
               </Button>
@@ -136,7 +144,11 @@ function Tracking({ job }: { job: JobDetail }) {
               </Button>
             </>
           ) : (
-            <span className="text-sm text-muted-foreground">Set an interview time to get the Google Calendar link and .ics.</span>
+            <span className="text-sm text-muted-foreground">
+              {job.interview_at
+                ? "Interview date/time is not a valid ISO timestamp — update it above for Google Calendar & .ics."
+                : "Set an interview time to get the Google Calendar link and .ics."}
+            </span>
           )}
         </div>
       </CardContent>
@@ -149,15 +161,22 @@ function Activity({ job }: { job: JobDetail }) {
   const today = () => new Date().toLocaleDateString("en-CA") // YYYY-MM-DD in local time
   const [text, setText] = React.useState("")
   const [date, setDate] = React.useState(today)
+  const [adding, setAdding] = React.useState(false)
   const log = job.activity ?? []
   const add = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!text.trim()) return
-    await api("/api/jobs/" + encodeURIComponent(job.ref) + "/activity", { method: "POST", body: { text: text.trim(), date } })
-    setText("")
-    setDate(today())
-    toast("Added to activity")
-    await refreshAll()
+    if (!text.trim() || adding) return
+    setAdding(true)
+    try {
+      await api("/api/jobs/" + encodeURIComponent(job.ref) + "/activity", { method: "POST", body: { text: text.trim(), date } })
+      setText("")
+      setDate(today())
+      toast("Added to activity")
+      await refreshAll()
+    } catch {
+    } finally {
+      setAdding(false)
+    }
   }
   return (
     <Card>
@@ -175,8 +194,8 @@ function Activity({ job }: { job: JobDetail }) {
           />
           <div className="flex flex-wrap items-center gap-2">
             <Input aria-label="Date" type="date" className="w-auto" value={date} onChange={(e) => setDate(e.target.value)} />
-            <Button type="submit" variant="outline" disabled={!text.trim()}>
-              Add
+            <Button type="submit" variant="outline" disabled={adding || !text.trim()}>
+              {adding ? "Adding…" : "Add"}
             </Button>
           </div>
         </form>
@@ -200,13 +219,30 @@ function Activity({ job }: { job: JobDetail }) {
 function SavedLinks({ job }: { job: JobDetail }) {
   const [label, setLabel] = React.useState("")
   const [url, setUrl] = React.useState("")
+  const [saving, setSaving] = React.useState(false)
   const urls = job.saved_urls ?? []
   const add = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!url.trim()) return
-    await patchJob(job.ref, { saved_urls: [...urls, { url: url.trim(), label: label.trim(), added: new Date().toISOString() }] }, "Link saved")
-    setUrl("")
-    setLabel("")
+    if (!url.trim() || saving) return
+    setSaving(true)
+    try {
+      await patchJob(job.ref, { saved_urls: [...urls, { url: url.trim(), label: label.trim(), added: new Date().toISOString() }] }, "Link saved")
+      setUrl("")
+      setLabel("")
+    } catch {
+    } finally {
+      setSaving(false)
+    }
+  }
+  const removeAt = async (idx: number) => {
+    if (saving) return
+    setSaving(true)
+    try {
+      await patchJob(job.ref, { saved_urls: urls.filter((_, x) => x !== idx) })
+    } catch {
+    } finally {
+      setSaving(false)
+    }
   }
   return (
     <Card>
@@ -224,7 +260,8 @@ function SavedLinks({ job }: { job: JobDetail }) {
                 size="sm"
                 variant="outline"
                 className="ml-auto"
-                onClick={() => patchJob(job.ref, { saved_urls: urls.filter((_, x) => x !== i) })}
+                disabled={saving}
+                onClick={() => removeAt(i)}
               >
                 Remove
               </Button>
@@ -236,7 +273,7 @@ function SavedLinks({ job }: { job: JobDetail }) {
         <form onSubmit={add} className="mt-1 flex gap-2">
           <Input aria-label="Link label" placeholder="Label" className="w-36" value={label} onChange={(e) => setLabel(e.target.value)} />
           <Input aria-label="Link URL" placeholder="https://…" className="flex-1" value={url} onChange={(e) => setUrl(e.target.value)} />
-          <Button type="submit" size="sm" variant="outline" className="self-center">
+          <Button type="submit" size="sm" variant="outline" className="self-center" disabled={saving || !url.trim()}>
             Add
           </Button>
         </form>
@@ -249,20 +286,31 @@ function SavedLinks({ job }: { job: JobDetail }) {
 function Screenshots({ job }: { job: JobDetail }) {
   const [hot, setHot] = React.useState(false)
   const [big, setBig] = React.useState<string | null>(null)
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null)
   const upload = React.useCallback(
     async (files: (File | null)[]) => {
       const images = files.filter((f): f is File => !!f && f.type.startsWith("image/"))
       if (!images.length) return
+      let savedAny = false
       for (const file of images) {
-        const dataUrl = await new Promise<string>((resolve) => {
-          const fr = new FileReader()
-          fr.onload = () => resolve(String(fr.result))
-          fr.readAsDataURL(file)
-        })
-        await api(`/api/jobs/${encodeURIComponent(job.ref)}/screenshots`, { method: "POST", body: { data_url: dataUrl, caption: "" } })
-        toast("Screenshot saved")
+        try {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const fr = new FileReader()
+            fr.onload = () => resolve(String(fr.result))
+            fr.onerror = () => reject(new Error("Could not read image file"))
+            fr.onabort = () => reject(new Error("Image read aborted"))
+            fr.readAsDataURL(file)
+          })
+          await api(`/api/jobs/${encodeURIComponent(job.ref)}/screenshots`, { method: "POST", body: { data_url: dataUrl, caption: "" } })
+          toast("Screenshot saved")
+          savedAny = true
+        } catch (e) {
+          if (!(e instanceof ApiError)) {
+            toast.error(e instanceof Error ? e.message : "Failed to read screenshot")
+          }
+        }
       }
-      await refreshAll()
+      if (savedAny) await refreshAll()
     },
     [job.ref]
   )
@@ -271,7 +319,7 @@ function Screenshots({ job }: { job: JobDetail }) {
       const items = [...(e.clipboardData?.items ?? [])].filter((i) => i.type.startsWith("image/"))
       if (!items.length) return
       e.preventDefault()
-      upload(items.map((i) => i.getAsFile()))
+      void upload(items.map((i) => i.getAsFile()))
     }
     document.addEventListener("paste", onPaste)
     return () => document.removeEventListener("paste", onPaste)
@@ -284,8 +332,10 @@ function Screenshots({ job }: { job: JobDetail }) {
       action: "Archive",
     })
     if (!ok) return
-    await api("/api/shots/" + encodeURIComponent(id), { method: "DELETE" })
-    await refreshAll()
+    try {
+      await api("/api/shots/" + encodeURIComponent(id), { method: "DELETE" })
+      await refreshAll()
+    } catch {}
   }
 
   return (
@@ -296,10 +346,18 @@ function Screenshots({ job }: { job: JobDetail }) {
       <CardContent className="flex flex-col gap-3">
         <label
           tabIndex={0}
+          role="button"
+          aria-label="Upload or paste screenshots"
           className={cn(
             "cursor-pointer rounded-xl border border-dashed p-5 text-center text-sm text-muted-foreground",
             hot && "border-primary bg-primary/10"
           )}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault()
+              fileInputRef.current?.click()
+            }
+          }}
           onDragOver={(e) => {
             e.preventDefault()
             setHot(true)
@@ -308,11 +366,22 @@ function Screenshots({ job }: { job: JobDetail }) {
           onDrop={(e) => {
             e.preventDefault()
             setHot(false)
-            upload([...e.dataTransfer.files])
+            void upload([...e.dataTransfer.files])
           }}
         >
           Paste a screenshot here (⌘V), drop an image, or <span className="text-success">pick a file</span>
-          <input type="file" accept="image/*" multiple hidden onChange={(e) => upload([...(e.target.files ?? [])])} />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(e) => {
+              const list = [...(e.target.files ?? [])]
+              e.target.value = ""
+              void upload(list)
+            }}
+          />
         </label>
         {!!job.screenshots?.length && (
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
@@ -356,15 +425,31 @@ function JobView({ job }: { job: JobDetail }) {
   const paused = isPaused(policy, job.company) && job.status === "To apply"
 
   const setStatus = async (s: string) => {
-    await patchJob(job.ref, { status: s }, "Status: " + s)
-    if (s === "Interview scheduled" && !job.interview_at) toast("Set the interview time below for the calendar link")
-    if (s === "On hold" && !job.hold_reason) toast("Say what is blocking it under “On hold because”, in Tracking")
+    try {
+      await patchJob(job.ref, { status: s }, "Status: " + s)
+      if (s === "Interview scheduled" && !job.interview_at) toast("Set the interview time below for the calendar link")
+      if (s === "On hold" && !job.hold_reason) toast("Say what is blocking it under “On hold because”, in Tracking")
+    } catch {}
   }
   const saveAnswer = async (i: number, text: string) => {
     const next = answers.map((a) => ({ ...a }))
-    next[i] = { ...next[i], a: text }
-    await patchJob(job.ref, { answers: next }, "Answer saved")
+    next[i] = { ...next[i], a: text, edited: true }
+    try {
+      await patchJob(job.ref, { answers: next }, "Answer saved")
+    } catch {}
   }
+  const approveAnswer = async (i: number, liveText: string) => {
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.ref)}/answers/approve`, {
+        method: "POST",
+        body: { index: i, a: liveText },
+      })
+      toast.success("Approved answer for autofill")
+      await refreshAll()
+    } catch {}
+  }
+  const primaryApplyUrl = firstSafeUrl(job.apply_url, job.posting_url)
+  const secondaryPostingUrl = job.posting_url && job.posting_url !== job.apply_url ? safeHttpUrl(job.posting_url) : "#"
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -394,20 +479,20 @@ function JobView({ job }: { job: JobDetail }) {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {safeUrl(job.apply_url || job.posting_url) === "#" ? (
+          {primaryApplyUrl === "#" ? (
             <Button size="lg" disabled>
               Open application ↗
             </Button>
           ) : (
             <Button asChild size="lg">
-              <a href={safeUrl(job.apply_url || job.posting_url)} target="_blank" rel="noopener noreferrer">
+              <a href={primaryApplyUrl} target="_blank" rel="noopener noreferrer">
                 Open application ↗
               </a>
             </Button>
           )}
-          {job.posting_url && job.posting_url !== job.apply_url && safeUrl(job.posting_url) !== "#" && (
+          {secondaryPostingUrl !== "#" && (
             <Button asChild size="lg" variant="outline">
-              <a href={safeUrl(job.posting_url)} target="_blank" rel="noopener noreferrer">
+              <a href={secondaryPostingUrl} target="_blank" rel="noopener noreferrer">
                 Posting ↗
               </a>
             </Button>
@@ -485,16 +570,27 @@ function JobView({ job }: { job: JobDetail }) {
             </CardHeader>
             <CardContent className="flex flex-col gap-2.5">
               {answers.length ? (
-                answers.map((a, i) => (
-                  <AnswerCard
-                    key={i}
-                    question={a.q}
-                    answer={a.a}
-                    needsReview={!!a.needs_review}
-                    badges={a.required ? <Badge variant="muted">required</Badge> : undefined}
-                    onSave={(t) => saveAnswer(i, t)}
-                  />
-                ))
+                answers.map((a, i) => {
+                  const gNote = a.grounding_issues?.length ? a.grounding_issues.join(" · ") : a.review_note || a.note
+                  return (
+                    <AnswerCard
+                      key={i}
+                      question={a.q}
+                      answer={a.a}
+                      needsReview={truthy(a.needs_review)}
+                      note={gNote}
+                      badges={
+                        <>
+                          {a.required && <Badge variant="muted">required</Badge>}
+                          {a.ai_drafted && <Badge variant="info">AI</Badge>}
+                          {a.ai_drafted && a.approved && !truthy(a.needs_review) && <Badge variant="success">approved</Badge>}
+                        </>
+                      }
+                      onApprove={(liveText) => approveAnswer(i, liveText)}
+                      onSave={(t) => saveAnswer(i, t)}
+                    />
+                  )
+                })
               ) : (
                 <p className="text-muted-foreground">No job-specific answers yet. Use the library.</p>
               )}

@@ -17,12 +17,16 @@ Standard library only (Python 3.9+).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import platform
 import sys
 import urllib.error
 import urllib.request
+import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "app"))
@@ -88,6 +92,7 @@ def main():
     p.add_argument("--llm-effort", default=os.environ.get("NJC_LLM_EFFORT") or "", help="optional reasoning_effort for thinking models")
     p.add_argument("--sync-user", action="store_true", help="export/sync user.md before preparing")
     p.add_argument("--interactive", action="store_true", help="prompt once for each missing required fact and save to profile/user.md")
+    p.add_argument("--open-first-ready", action="store_true", help="after batch prep, open ONLY the single top auto_ready role in your browser (never opens multiple tabs)")
     p.add_argument("--json", action="store_true", help="print machine-readable JSON report")
     args = p.parse_args()
     want_cover = not args.no_cover_letter
@@ -99,7 +104,16 @@ def main():
 
     targets = pick_targets(args.url, args)
     if not targets:
-        print("No matching roles found.")
+        if args.json:
+            print(json.dumps({
+                "results": [],
+                "missing_facts": [],
+                "triage_counts": {"ready": 0, "need_fact": 0, "login": 0, "captcha": 0, "hand_fill": 0, "closed": 0},
+                "triage_summary": "0 ready, 0 need a fact, 0 login, 0 captcha, 0 hand fill, 0 closed",
+                "first_ready": None,
+            }, indent=2))
+        else:
+            print("No matching roles found.")
         return
 
     results = []
@@ -111,11 +125,24 @@ def main():
         try:
             if args.probe_only:
                 pr = api(args.url, "/api/jobs/%s/probe" % ref, method="POST", body={"close_if_gone": args.close_gone})
+                ptags = []
+                if pr.get("live") is False:
+                    ptags.append("closed")
+                if pr.get("has_bot_gate"):
+                    ptags.append("captcha")
+                if pr.get("needs_login"):
+                    ptags.append("login_1password")
+                if pr.get("fill_mode") == "hand_fill":
+                    ptags.append("hand_fill")
+                elif pr.get("fill_mode") == "auto_ready" and not ptags:
+                    ptags.append("ready")
                 results.append({
                     "ref": ref, "company": j.get("company"), "role": j.get("role"),
                     "ats": pr.get("ats") or j.get("ats") or "-",
+                    "apply_url": pr.get("discovered_apply_url") or j.get("apply_url") or j.get("posting_url") or "",
                     "live": pr.get("live"),
                     "fill_mode": pr.get("fill_mode"),
+                    "blocker_tags": ptags,
                     "questions": pr.get("questions_count") or 0,
                     "hand_fill_reasons": pr.get("hand_fill_reasons") or [],
                 })
@@ -135,24 +162,29 @@ def main():
                 "force_answers": False,
             })
             if prep.get("live") is False:
-                results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": False, "crawl": prep.get("crawl")})
+                results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": False, "blocker_tags": ["closed"], "crawl": prep.get("crawl")})
                 continue
 
             if use_llm:
-                RT.tailor_one(
-                    args.url, ref, style=args.style, cover_letter=want_cover,
-                    llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key,
-                    llm_effort=args.llm_effort, render_pdf=not args.no_pdf,
-                )
+                cm = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+                with cm:
+                    RT.tailor_one(
+                        args.url, ref, style=args.style, cover_letter=want_cover,
+                        llm_url=args.llm_url, llm_model=args.llm_model, api_key=args.llm_key,
+                        llm_effort=args.llm_effort, render_pdf=not args.no_pdf,
+                    )
                 prep["packet"] = api(args.url, "/api/jobs/%s/packet" % ref)
                 prep["resume"] = api(args.url, "/api/jobs/%s/resume" % ref)
 
             pkt = prep.get("packet") or {}
             res_info = prep.get("resume") or {}
-            errs = list(prep.get("errors") or [])
-            if res_info.get("pdf_error"):
+            errs = []
+            for e_msg in prep.get("errors") or []:
+                if e_msg and e_msg not in errs:
+                    errs.append(e_msg)
+            if res_info.get("pdf_error") and not any("CV PDF" in x for x in errs):
                 errs.append("CV PDF: " + str(res_info["pdf_error"]))
-            if res_info.get("cover_letter_pdf_error"):
+            if res_info.get("cover_letter_pdf_error") and not any("Cover" in x for x in errs):
                 errs.append("Cover PDF: " + str(res_info["cover_letter_pdf_error"]))
             if not (res_info.get("guard") or {}).get("ok", True):
                 errs.append("Truth guard warnings: %d" % len((res_info.get("guard") or {}).get("issues") or []))
@@ -169,11 +201,13 @@ def main():
                 "company": j.get("company"),
                 "role": j.get("role"),
                 "ats": (prep.get("job") or {}).get("ats") or j.get("ats") or "-",
+                "apply_url": pkt.get("apply_url") or (prep.get("job") or {}).get("apply_url") or j.get("apply_url") or "",
                 "live": prep.get("live_status", "unchecked"),
                 "coverage_pct": ((res_info.get("analysis") or {}).get("coverage_pct")),
                 "pdf_file": res_info.get("pdf_file"),
                 "cover_pdf": ((res_info.get("cover_letter") or {}).get("pdf_file")),
                 "fill_mode": pkt.get("fill_mode") or "needs_prep",
+                "blocker_tags": pkt.get("blocker_tags") or [],
                 "errors": errs,
                 "readiness": (pkt.get("readiness") or {}),
             })
@@ -183,8 +217,61 @@ def main():
             hand_fill_roles.append((ref, j.get("company"), "Error: %s" % e))
             results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": "error", "error": str(e)})
 
+    # Feature 2.5: Concise blocker triage counts + single top auto_ready role (never opens 5 tabs at once!)
+    triage_counts = {"ready": 0, "need_fact": 0, "login": 0, "captcha": 0, "hand_fill": 0, "closed": 0}
+    ready_roles = []
+    for r in results:
+        tags = set(r.get("blocker_tags") or [])
+        if r.get("live") is False or "closed" in tags:
+            triage_counts["closed"] += 1
+        if "captcha" in tags:
+            triage_counts["captcha"] += 1
+        if "login_1password" in tags:
+            triage_counts["login"] += 1
+        if "missing_fact" in tags or ((r.get("readiness") or {}).get("missing_count") or 0) > 0:
+            triage_counts["need_fact"] += 1
+        if r.get("fill_mode") == "hand_fill" or "hand_fill" in tags or r.get("error"):
+            triage_counts["hand_fill"] += 1
+        is_blocked_tag = any(t in tags for t in ("closed", "captcha", "hand_fill", "missing_fact", "login_1password"))
+        if ("ready" in tags or (r.get("fill_mode") == "auto_ready" and not is_blocked_tag)) and not r.get("errors") and r.get("apply_url"):
+            triage_counts["ready"] += 1
+            ready_roles.append(r)
+
+    first_ready = ready_roles[0] if ready_roles else None
+    triage_line = "%d ready, %d need a fact, %d login, %d captcha, %d hand fill, %d closed" % (
+        triage_counts["ready"], triage_counts["need_fact"], triage_counts["login"],
+        triage_counts["captcha"], triage_counts["hand_fill"], triage_counts["closed"],
+    )
+
+    def _maybe_open_first_ready(out_stream):
+        if not args.open_first_ready:
+            return
+        if not first_ready:
+            out_stream.write("\nNo auto_ready role available to open in this batch.\n")
+            return
+        open_url = str(first_ready.get("apply_url") or "").strip()
+        if urlparse(open_url).scheme not in ("http", "https"):
+            out_stream.write("\nRefused to open non-HTTP(S) URL for %s.\n" % first_ready["ref"])
+            return
+        out_stream.write("\nNext single auto_ready review tab: %s (%s - %s)\n  URL: %s\n" % (
+            first_ready["ref"], first_ready["company"], first_ready["role"], open_url
+        ))
+        has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or platform.system() in ("Darwin", "Windows"))
+        if has_display:
+            webbrowser.open_new_tab(open_url)
+            out_stream.write("Opened 1 review tab (never opens multiple apply tabs at once). Review and submit yourself.\n")
+        else:
+            out_stream.write("Headless host detected: open the URL above on your desktop client (or click 'Open next ready' in /queue).\n")
+
     if args.json:
-        print(json.dumps({"results": results, "missing_facts": list(missing_by_q.values())}, indent=2))
+        print(json.dumps({
+            "results": results,
+            "missing_facts": list(missing_by_q.values()),
+            "triage_counts": triage_counts,
+            "triage_summary": triage_line,
+            "first_ready": first_ready,
+        }, indent=2))
+        _maybe_open_first_ready(sys.stderr)
         return
 
     print("\n%-7s %-20s %-30s %-11s %-9s %-12s %-5s %-4s %s" % (
@@ -219,6 +306,7 @@ def main():
             arts,
         ))
 
+    print("\nBatch triage: %s" % triage_line)
     if hand_fill_roles:
         print("\nHAND FILL / ATTENTION NEEDED (%d):" % len(hand_fill_roles))
         for ref, co, why in hand_fill_roles:
@@ -241,6 +329,8 @@ def main():
                 print("Saved %d confirmed facts (and refreshed user.md). Re-run to verify 100%% readiness." % saved)
     elif not hand_fill_roles and not args.probe_only:
         print("\nAll prepared roles have CV + Cover Letter PDFs, zero missing facts, and zero hand-fill flags!")
+
+    _maybe_open_first_ready(sys.stdout)
 
 
 if __name__ == "__main__":

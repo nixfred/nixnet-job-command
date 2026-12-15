@@ -782,6 +782,382 @@ class AutomationApiTests(unittest.TestCase):
         self.assertNotIn("do-not-export", md_out)
         self.assertNotIn("Portal password", md_out)
 
+        # 5. /api/profile/facts also rejects secret-looking questions
+        code, bad_fact = self.req("POST", "/api/profile/facts", {"q": "Portal password", "a": "secret123"})
+        self.assertEqual(code, 400)
+        self.assertIn("secret", (bad_fact.get("error") or "").lower())
+
+    def test_v080_part2_grounding_approval_learning_sync_triage_and_wizard(self):
+        # 1. Feature 2.1: Wizard button allowlist/denylist & subframe URL guard in builder/form_filler.py
+        sys.path.insert(0, str(REPO / "builder"))
+        import form_filler as FF
+        self.assertTrue(FF.is_safe_wizard_button("Next"))
+        self.assertTrue(FF.is_safe_wizard_button("Save and Continue"))
+        self.assertTrue(FF.is_safe_wizard_button("Review Application"))
+        self.assertTrue(FF.is_safe_wizard_button("Continue", "bottom-navigation-next-button"))
+        self.assertFalse(FF.is_safe_wizard_button("Submit"))
+        self.assertFalse(FF.is_safe_wizard_button("Submit Application"))
+        self.assertFalse(FF.is_safe_wizard_button("Apply Now"))
+        self.assertFalse(FF.is_safe_wizard_button("Next", "submit-application-btn"))
+        self.assertFalse(FF.is_safe_wizard_button("Next", "", input_type="submit"))
+        self.assertFalse(FF.is_safe_wizard_button("Accept Terms"))
+        self.assertTrue(FF.is_allowed_frame_url("https://boards.greenhouse.io/acme/jobs/1", "https://acme.example.com/careers"))
+        self.assertTrue(FF.is_allowed_frame_url("https://apply.acme.example.com/form", "https://careers.acme.example.com/job"))
+        self.assertFalse(FF.is_allowed_frame_url("https://widget.intercom.io/messenger", "https://acme.example.com/careers"))
+
+        # 2. Feature 2.2: Dossier grounding checker flags hallucinated URL, year, %, $, employer, never_say
+        master_md = (REPO / "resumes" / "master.example.md").read_text(encoding="utf-8")
+        bad_draft = (
+            "In 2013 I worked at FakeMegaCorp where I boosted speed by 87% and saved $99M. "
+            "See my talk at https://evil-hallucinated.example.org/video as a total rockstar."
+        )
+        g_bad = AIA.verify_answer_grounding(
+            bad_draft,
+            master_md=master_md,
+            profile={"display_name": "Alex Rivera"},
+            facts=[],
+            identity_setting={"fields": [{"label": "Website", "value": "https://alex.example.com"}]},
+            job={"company": "Acme Cloud", "role": "Solutions Engineer", "jd": "Kubernetes"},
+            rules=[{"rule": "No hype", "never_say": ["rockstar"]}],
+        )
+        self.assertFalse(g_bad["ok"])
+        joined_g = " ".join(g_bad["issues"]).lower()
+        self.assertIn("evil-hallucinated.example.org", joined_g)
+        self.assertIn("2013", joined_g)
+        self.assertIn("87%", joined_g)
+        self.assertIn("$99m", joined_g)
+        self.assertIn("fakemegacorp", joined_g)
+        self.assertIn("rockstar", joined_g)
+
+        clean_draft = "I build Kubernetes infrastructure and private AI deployments matching Acme Cloud's engineering focus."
+        g_ok = AIA.verify_answer_grounding(
+            clean_draft,
+            master_md=master_md,
+            profile={"display_name": "Alex Rivera"},
+            facts=[],
+            identity_setting={"fields": [{"label": "Website", "value": "https://alex.example.com"}]},
+            job={"company": "Acme Cloud", "role": "Solutions Engineer", "jd": "Kubernetes"},
+            rules=[{"rule": "No hype", "never_say": ["rockstar"]}],
+        )
+        self.assertTrue(g_ok["ok"], g_ok)
+
+        # Accept-then-fill gate: flagged AI draft stays out of field_plan (action=review_ai_draft, value="") until approved!
+        code, patched = self.req("PATCH", "/api/jobs/J-001", {
+            "questions": [
+                {"label": "Why do you want to work at Acme Cloud?", "name": "why_co", "type": "textarea", "required": True},
+                {"label": "Do you agree to our privacy policy?", "name": "priv_ok", "type": "checkbox", "required": True},
+                {"label": "What is your favorite programming paradigm?", "name": "fav_para", "type": "input_text", "required": True},
+            ],
+            "answers": [
+                {
+                    "q": "Why do you want to work at Acme Cloud?",
+                    "a": "In 2013 I worked at FakeMegaCorp and I am a rockstar.",
+                    "ai_drafted": True,
+                    "needs_review": True,
+                    "approved": False,
+                    "grounding_issues": ["Unverified year in draft: 2013", "Profile rule violation: rockstar"],
+                }
+            ],
+        })
+        self.assertEqual(code, 200)
+        code, pkt_before = self.req("GET", "/api/jobs/J-001/packet")
+        self.assertEqual(code, 200)
+        by_name = {f["name"]: f for f in pkt_before["field_plan"]}
+        self.assertEqual(by_name["why_co"]["action"], "review_ai_draft")
+        self.assertEqual(by_name["why_co"]["value"], "")
+        self.assertGreaterEqual(len(pkt_before.get("pending_ai_reviews") or []), 1)
+
+        # Approving while never_say rule is still violated must fail with 400
+        code, _ = self.req("POST", "/api/profile/rules", {"rule": "No hype", "never_say": ["rockstar"]})
+        self.assertEqual(code, 201)
+        code, ap_bad = self.req("POST", "/api/jobs/J-001/answers/approve", {"index": 0})
+        self.assertEqual(code, 400)
+        self.assertIn("rule", (ap_bad.get("error") or "").lower())
+
+        # Approving with clean edited text promotes answer into field_plan action=fill!
+        code, ap_ok = self.req("POST", "/api/jobs/J-001/answers/approve", {
+            "index": 0,
+            "a": "Acme Cloud's infrastructure work aligns directly with my Kubernetes systems experience.",
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(ap_ok["ok"])
+        by_name_after = {f["name"]: f for f in ap_ok["packet"]["field_plan"]}
+        self.assertEqual(by_name_after["why_co"]["action"], "fill")
+        self.assertIn("Kubernetes", by_name_after["why_co"]["value"])
+        self.assertEqual(len(ap_ok["packet"].get("pending_ai_reviews") or []), 0)
+
+        # 3. Feature 2.3: Learn verified deterministic label mappings (never consent/EEO/AI/unverified!)
+        code, _ = self.req("POST", "/api/profile/facts", {"q": "Authorized to work in the United States", "a": "Yes"})
+        self.assertEqual(code, 201)
+        code, rep = self.req("POST", "/api/jobs/J-001/fill-report", {
+            "ok": True,
+            "ats": "Greenhouse",
+            "wizard_steps": 3,
+            "filled": [
+                {"label": "Primary US Work Eligibility Status", "source": "fact:Authorized to work in the United States", "verified": True},
+                {"label": "I agree to privacy terms", "source": "fact:Authorized to work in the United States", "verified": True},
+                {"label": "Gender identity", "source": "fact:Authorized to work in the United States", "verified": True},
+                {"label": "Why do you want to work here?", "source": "ai_draft", "verified": True, "ai_drafted": True},
+                {"label": "Reverted custom label", "source": "identity:email", "verified": False},
+            ],
+            "uploaded": [{"label": "Resume", "file": "J-001.pdf"}],
+            "failed": [],
+            "unmatched_required": [],
+            "blockers": [],
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(rep["learned_count"], 1)
+        self.assertEqual(rep["report"]["wizard_steps"], 3)
+
+        code, lm = self.req("GET", "/api/learned-mappings")
+        self.assertEqual(code, 200)
+        self.assertEqual(lm["count"], 1)
+        self.assertEqual(lm["mappings"][0]["label"], "Primary US Work Eligibility Status")
+
+        # Verify learned mapping resolves on a fresh question in packet!
+        code, _ = self.req("PATCH", "/api/jobs/J-002", {
+            "questions": [{"label": "Primary US Work Eligibility Status", "name": "elig_x", "type": "input_text", "required": True}]
+        })
+        self.assertEqual(code, 200)
+        code, pkt2 = self.req("GET", "/api/jobs/J-002/packet")
+        self.assertEqual(code, 200)
+        f_elig = {f["name"]: f for f in pkt2["field_plan"]}["elig_x"]
+        self.assertEqual(f_elig["value"], "Yes")
+        self.assertTrue(f_elig["source"].startswith("learned:fact:"), f_elig)
+
+        # Clear learned mappings endpoint works
+        code, cl_res = self.req("POST", "/api/learned-mappings/clear", {"all": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(cl_res["count"], 0)
+
+        # 4. Feature 2.7: Live DOM question labels sync (labels only, strips typed values & secrets!)
+        code, sync_res = self.req("POST", "/api/jobs/J-002/questions/sync", {
+            "ats": "Workday",
+            "url": "https://acme.myworkdayjobs.com/apply",
+            "questions": [
+                {"label": "Preferred Start Date", "name": "start_dt", "type": "input_text", "required": True, "value": "SHOULD_NEVER_STORE"},
+                {"label": "Portal Password", "name": "pw", "type": "password", "required": True},
+                {"label": "Security PIN", "name": "pin", "type": "input_text", "required": True},
+                {"label": "How did you hear about us?", "name": "hear_src", "type": "select", "required": True, "options": ["LinkedIn", "Referral"]},
+            ],
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(sync_res["added"], 2)
+        code, j2_full = self.req("GET", "/api/jobs/J-002")
+        self.assertEqual(code, 200)
+        q_labels = [q["label"] for q in j2_full["questions"]]
+        self.assertIn("Preferred Start Date", q_labels)
+        self.assertIn("How did you hear about us?", q_labels)
+        self.assertNotIn("Portal Password", q_labels)
+        self.assertNotIn("Security PIN", q_labels)
+        for q in j2_full["questions"]:
+            self.assertNotIn("value", q)
+
+        # 5. Feature 2.4 & 2.5: Blocker-grouped queue triage + shared missing-fact rollup
+        code, tri = self.req("GET", "/api/queue/triage")
+        self.assertEqual(code, 200)
+        self.assertIn("counts", tri)
+        self.assertIn("shared_missing_facts", tri)
+        self.assertIn("next_ready", tri)
+        self.assertGreaterEqual(tri["counts"]["consent_waiting"], 1)
+        self.assertTrue(any("favorite programming paradigm" in mf["label"].lower() for mf in tri["shared_missing_facts"]))
+        # Answering shared fact once clears it across triage!
+        code, _ = self.req("POST", "/api/profile/facts", {"q": "What is your favorite programming paradigm?", "a": "Pragmatic modular systems"})
+        self.assertEqual(code, 201)
+        code, tri2 = self.req("GET", "/api/queue/triage")
+        self.assertEqual(code, 200)
+        self.assertFalse(any("favorite programming paradigm" in mf["label"].lower() for mf in tri2["shared_missing_facts"]))
+
+        # 6. Feature 2.6: Portal login card metadata with safe op hint (NEVER password or --reveal!)
+        fake_logins = {
+            "available": True,
+            "portal_domain": "acme.myworkdayjobs.com",
+            "matches": [{
+                "id": "login-1",
+                "title": "Acme Workday",
+                "vault": "Personal",
+                "urls": ["https://acme.myworkdayjobs.com"],
+                "op_hint": 'op item get "Acme Workday" --vault "Personal" --fields label=username',
+            }],
+        }
+        with mock.patch.object(OP, "find_portal_logins", return_value=fake_logins):
+            code, op_job = self.req("GET", "/api/jobs/J-002/onepassword")
+        self.assertEqual(code, 200)
+        self.assertEqual(op_job["vault"], server.CFG.identity_vault)
+        self.assertIn("check-login J-002", op_job.get("check_login_command") or "")
+        m0 = op_job["portal_logins"]["matches"][0]
+        self.assertIn("--fields label=username", m0["op_hint"])
+        self.assertNotIn("password", m0["op_hint"].lower())
+        self.assertNotIn("--reveal", m0["op_hint"].lower())
+
+    def test_v080_second_bug_hunt_security_and_safety_regressions(self):
+        """Regression suite for all P0/P1 findings from the 4-way v0.8.0 adversarial bug hunt."""
+        import ats_fetch as ATSF
+        import form_filler as FF
+        import onepassword as OP
+        import user_md as UMD
+
+        # 1. Secret write bypasses blocked across /api/profile/facts (topic & value), /api/settings, and /api/onepassword/sync
+        fake_gh_tok = "ghp_" + ("x" * 36)
+        fake_sk_tok = "sk-" + ("test" * 6)
+        code, r_topic = self.req("POST", "/api/profile/facts", {"topic": "Portal Password", "a": "hunter2"})
+        self.assertEqual(code, 400, r_topic)
+        code, r_val = self.req("POST", "/api/profile/facts", {"q": "Favorite key", "a": fake_gh_tok})
+        self.assertEqual(code, 400, r_val)
+        code, r_set_facts = self.req("POST", "/api/settings", {"profile_facts": [{"q": "Recovery token", "a": "secret"}]})
+        self.assertEqual(code, 400, r_set_facts)
+        code, r_set_bad_type = self.req("POST", "/api/settings", {AF.LEARNED_MAP_KEY: "not-a-dict"})
+        self.assertEqual(code, 400, r_set_bad_type)
+        code, r_op_sync = self.req("POST", "/api/onepassword/sync", {
+            "vault": "Job Hunter",
+            "fields": [
+                {"label": "Email", "value": "alex@example.com"},
+                {"label": "Custom Field", "type": "CONCEALED", "value": "topsecret123"},
+                {"label": "Note", "purpose": "NOTES", "value": "private notes"},
+                {"label": "API Secret", "value": fake_sk_tok},
+            ],
+        })
+        self.assertEqual(code, 200, r_op_sync)
+        self.assertEqual(r_op_sync["fields_count"], 1)
+
+        # user_md strips secret facts on both export and parse
+        exported_md = UMD.export_user_md(
+            facts=[
+                {"q": "Authorized to work", "a": "Yes"},
+                {"q": "Portal Password", "a": "s3cr3t"},
+                {"q": "Normal Fact", "a": fake_gh_tok},
+            ]
+        )
+        self.assertIn("Authorized to work", exported_md)
+        self.assertNotIn("Portal Password", exported_md)
+        self.assertNotIn(fake_gh_tok, exported_md)
+        parsed_md = UMD.parse_user_md(
+            "## Confirmed Facts\n\n| Question | Answer | Confirmed | Note |\n| --- | --- | --- | --- |\n"
+            "| Authorized to work | Yes | 2026-01-01 | |\n"
+            "| Portal Password | s3cr3t | 2026-01-01 | |\n"
+            "| Normal Fact | %s | 2026-01-01 | |\n" % fake_gh_tok
+        )
+        self.assertEqual(len(parsed_md["facts"]), 1)
+        self.assertEqual(parsed_md["facts"][0]["q"], "Authorized to work")
+
+        # 2. 1Password op_hint uses shlex.quote + `--` against shell injection & excludes shared ATS hosts
+        with mock.patch.object(OP, "find_op_binary", return_value="/usr/bin/op"), mock.patch.object(OP, "auth_mode", return_value="service_account"):
+            fake_rows = [
+                {"id": "", "title": '$(touch /tmp/pwn) Acme', "vault": {"name": "Work's Vault"}, "urls": [{"href": "https://acme.example.com/login"}]},
+                {"id": "2", "title": "Random Greenhouse Login", "vault": {"name": "Work"}, "urls": [{"href": "https://boards.greenhouse.io/otherco"}]},
+            ]
+            fake_proc = mock.Mock(returncode=0, stdout=json.dumps(fake_rows), stderr="")
+            with mock.patch("subprocess.run", return_value=fake_proc):
+                res_op = OP.find_portal_logins("https://boards.greenhouse.io/acme/jobs/1", company="Acme")
+        self.assertEqual(len(res_op["matches"]), 1, res_op)
+        hint = res_op["matches"][0]["op_hint"]
+        self.assertIn("-- ", hint)
+        self.assertIn("'$(touch /tmp/pwn) Acme'", hint)
+
+        # 3. Sponsorship vs work-authorization inversion & tech-specific years non-fabrication
+        facts_sw = [
+            {"q": "Authorized to work in the United States", "a": "Yes"},
+            {"q": "Require visa sponsorship", "a": "No"},
+            {"q": "Years of relevant experience", "a": "15"},
+        ]
+        pkt_sw = AF.build_packet(
+            {
+                "ref": "J-SW", "company": "CloudCo", "role": "Staff Engineer", "status": "To apply",
+                "questions": [
+                    {"label": "Do you require work authorization sponsorship?", "name": "q_spon", "type": "select", "required": True, "options": [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]},
+                    {"label": "Are you authorized to work in the US without sponsorship?", "name": "q_auth", "type": "select", "required": True, "options": [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]},
+                    {"label": "How many years of Rust experience do you have?", "name": "q_rust", "type": "input_text", "required": True},
+                    {"label": "How many years of professional experience do you have?", "name": "q_tot", "type": "input_text", "required": True},
+                    {"label": "Upload Portfolio / Work Sample", "name": "q_port", "type": "input_file", "required": False},
+                    {"label": "Tell us your preference", "name": "q_opt_eeo", "type": "select", "required": False, "options": [{"label": "Hispanic or Latino", "value": "h"}, {"label": "Decline to self-identify", "value": "d"}]},
+                ],
+            },
+            profile={"display_name": "Alex Rivera"},
+            facts=facts_sw,
+        )
+        fp_sw = {f["name"]: f for f in pkt_sw["field_plan"]}
+        self.assertEqual(fp_sw["q_spon"]["value"], "No", fp_sw["q_spon"])
+        self.assertEqual(fp_sw["q_auth"]["value"], "Yes", fp_sw["q_auth"])
+        self.assertEqual(fp_sw["q_rust"]["action"], "ask_human", fp_sw["q_rust"])
+        self.assertEqual(fp_sw["q_tot"]["value"], "15", fp_sw["q_tot"])
+        self.assertEqual(fp_sw["q_port"]["action"], "skip_optional", fp_sw["q_port"])
+        self.assertEqual(fp_sw["q_opt_eeo"]["action"], "skip_voluntary", fp_sw["q_opt_eeo"])
+
+        # 4. Grounding URL query preservation & strict employer matching + deterministic fallback stays needs_review=True
+        g_url = AIA.verify_answer_grounding(
+            "Watch my demo at https://alex.example.com/fake-talk?v=999 where I worked at CloudScale Systems.",
+            master_md="# Alex Rivera\nBuilt cloud systems at Acme Corp (2020-2025).\n",
+            profile={"display_name": "Alex Rivera"},
+            identity_setting={"fields": [{"label": "Website", "value": "https://alex.example.com"}]},
+            job={"company": "TargetCo", "role": "Architect", "jd": "Kubernetes"},
+        )
+        self.assertFalse(g_url["ok"])
+        joined_u = " ".join(g_url["issues"]).lower()
+        self.assertIn("fake-talk", joined_u)
+        self.assertIn("cloudscale systems", joined_u)
+
+        # Deterministic fallback ALWAYS sets needs_review=True, approved=False
+        fb_res = AIA.draft_answers(
+            {"ref": "J-FB", "company": "TargetCo", "role": "Architect", "jd": "Kubernetes", "questions": [{"label": "Why do you want to work at TargetCo?", "type": "textarea", "required": True}]},
+            master_md="# Alex Rivera\nKubernetes infrastructure engineer.\n",
+            profile={"display_name": "Alex Rivera"},
+            llm_cfg={},
+        )
+        self.assertTrue(fb_res["drafted"])
+        self.assertTrue(fb_res["drafted"][0]["needs_review"])
+        self.assertFalse(fb_res["drafted"][0]["approved"])
+
+        # 5. Learned mappings reject flagged/substring/non-allowlisted identity keys & unverified fills
+        self.assertFalse(AF.can_learn_label("Custom Field", "identity:password"))
+        self.assertFalse(AF.can_learn_label("Custom Field", "identity:raw_fields"))
+        self.assertTrue(AF.can_learn_label("Primary Work Phone", "identity:phone"))
+        code, rep_sub = self.req("POST", "/api/jobs/J-001/fill-report", {
+            "ok": True,
+            "ats": "Ashby",
+            "wizard_steps": "bad-int",
+            "filled": [
+                {"label": "Substring guessed field", "source": "identity:phone", "verified": True, "match_kind": "substring"},
+                {"label": "Flagged field", "source": "identity:phone", "verified": True, "flagged": True},
+                {"label": "Missing verified bool", "source": "identity:phone"},
+            ],
+            "uploaded": [{"label": "Resume", "file": "J-001.pdf"}],
+            "failed": [],
+            "unmatched_required": [],
+            "blockers": [],
+        })
+        self.assertEqual(code, 200, rep_sub)
+        self.assertEqual(rep_sub["learned_count"], 0)
+        self.assertEqual(rep_sub["report"]["wizard_steps"], 1)
+
+        # 6. SSRF checks block deprecated IPv6 site-local & malformed ports
+        self.assertFalse(ATSF._is_public_ip("fec0::1"))
+        ok_port, err_port, _ = ATSF._resolve_public_url("https://example.com:99999/apply")
+        self.assertFalse(ok_port)
+        self.assertTrue(err_port)
+
+        # 7. Wizard button safety refuses <button type="submit">, Agree/Consent/Login, and about:blank frames
+        self.assertFalse(FF.is_safe_wizard_button("Continue", "", input_type="submit", is_known_wizard_footer=False))
+        self.assertTrue(FF.is_safe_wizard_button("Continue", "", input_type="submit", is_known_wizard_footer=True))
+        self.assertFalse(FF.is_safe_wizard_button("Agree and Continue"))
+        self.assertFalse(FF.is_safe_wizard_button("Sign In"))
+        self.assertFalse(FF.is_safe_wizard_button("", "bottom-navigation-next-button"))
+        self.assertFalse(FF.is_allowed_frame_url("about:blank", "https://acme.example.com/careers"))
+        self.assertFalse(FF.is_allowed_frame_url("about:srcdoc", "https://acme.example.com/careers"))
+
+        # 8. clear_hand_fill clears probe/report hand-fill flag cleanly & DERIVED_FIELDS aren't persisted
+        code, _ = self.req("PATCH", "/api/jobs/J-002", {
+            "form_probe": {"fill_mode": "hand_fill", "hand_fill_reasons": ["CAPTCHA"], "probed_at": "2026-01-01T00:00:00"},
+            "hand_fill_needed": True,
+            "hand_fill_reason": "CAPTCHA",
+            "blocker_tags": ["should_not_persist"],
+        })
+        self.assertEqual(code, 200)
+        code, _ = self.req("PATCH", "/api/jobs/J-002", {"hand_fill_needed": False, "hand_fill_reason": "", "clear_hand_fill": True})
+        self.assertEqual(code, 200)
+        code, pkt_clr = self.req("GET", "/api/jobs/J-002/packet")
+        self.assertEqual(code, 200)
+        self.assertFalse(pkt_clr["hand_fill_needed"])
+
 
 if __name__ == "__main__":
     unittest.main()

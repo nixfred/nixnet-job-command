@@ -76,17 +76,35 @@ LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ANY_ADDR = {"0.0.0.0", "::"}
 
 def _host_only(h):
-    """'Example.com:8742' -> 'example.com', '[::1]:8742' -> '::1'."""
+    """'Example.com:8742' -> 'example.com', '[::1]:8742' -> '::1'. Rejects non-numeric port injection."""
     h = (h or "").strip().lower()
+    if not h or any(c in h for c in " \t\r\n;/\\'\"`$"):
+        return ""
     if h.startswith("["):
-        return h[1:h.find("]")] if "]" in h else h[1:]
-    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+        end = h.find("]")
+        if end < 0:
+            return ""
+        rest = h[end + 1:]
+        if rest and not re.match(r"^:\d{1,5}$", rest):
+            return ""
+        return h[1:end]
+    if h.count(":") == 1:
+        host, port = h.rsplit(":", 1)
+        if not port.isdigit():
+            return ""
+        return host
+    return h
 
 def _norm_origin_netloc(u):
     host = (u.hostname or "").lower()
+    if not host:
+        return ""
     if ":" in host and not host.startswith("["):
         host = "[%s]" % host
-    port = u.port
+    try:
+        port = u.port
+    except ValueError:
+        return ""
     if port is None:
         return host
     if (u.scheme == "http" and port == 80) or (u.scheme == "https" and port == 443):
@@ -96,10 +114,13 @@ def _norm_origin_netloc(u):
 
 def _norm_host_header(host_hdr, scheme="http"):
     h = (host_hdr or "").strip().lower()
-    if not h:
+    if not h or any(c in h for c in " \t\r\n;/\\'\"`$"):
         return ""
-    u = urlparse("%s://%s" % (scheme, h))
-    return _norm_origin_netloc(u)
+    try:
+        u = urlparse("%s://%s" % (scheme, h))
+        return _norm_origin_netloc(u)
+    except ValueError:
+        return ""
 
 
 def allowed_hosts():
@@ -572,7 +593,21 @@ def is_starred(d):
 # apply limits (/api/company-skips, /api/company-limits), not from the job.
 DERIVED_FIELDS = frozenset(("company_paused", "pause_until", "pause_reason", "search", "n_answers", "n_custom",
                             "n_questions", "who_contacts", "contacts_live", "activity",
-                            "has_tailored_cv", "has_cover_letter_pdf", "fill_mode"))
+                            "has_tailored_cv", "has_cover_letter_pdf", "fill_mode",
+                            "missing_facts_count", "pending_ai_reviews", "has_consent_gates",
+                            "needs_login", "has_bot_gate", "blocker_tags"))
+
+_ref_locks_guard = threading.Lock()
+_ref_locks = {}
+
+
+def _ref_lock(ref):
+    with _ref_locks_guard:
+        lk = _ref_locks.get(ref)
+        if lk is None:
+            lk = threading.RLock()
+            _ref_locks[ref] = lk
+        return lk
 
 # ---- activity log: dated free-text notes on a role ("recruiter called", "sent the take-home") ----
 # The history table records which field changed. This is what happened, in the user's or an agent's words.
@@ -667,30 +702,207 @@ def _tailored_index():
     return cv_refs, cl_refs
 
 
+def _quick_missing_required(job, facts, ident_setting, learned_map, clean_lib):
+    """Fast missing-required-questions scan for queue triage & light job annotations (no PDF I/O)."""
+    qs = job.get("questions") or []
+    if not qs:
+        return [], False
+    ident = AF.build_identity_map(job, CFG.profile, ident_setting, cfg=CFG)
+    missing = []
+    has_consent = False
+    for q in qs:
+        if not isinstance(q, dict):
+            continue
+        label = str(q.get("label") or q.get("q") or "").strip()
+        name = str(q.get("name") or "").strip()
+        ftype = str(q.get("type") or "text").strip().lower()
+        options = AF._norm_options(q.get("options") if isinstance(q.get("options"), list) else [])
+        if ftype in ("input_hidden", "hidden") or name.lower() in ("latitude", "longitude"):
+            continue
+        opt_blob = " ".join(str(o.get("label") or "") for o in options)
+        if AF.VOLUNTARY_EEO_RE.search(label) or AF.VOLUNTARY_EEO_RE.search(name) or AF.VOLUNTARY_EEO_RE.search(opt_blob):
+            continue
+        if AF.CONSENT_RE.search(label) or AF.CONSENT_RE.search(name) or AF.CONSENT_RE.search(opt_blob):
+            has_consent = True
+            continue
+        if not q.get("required"):
+            continue
+        is_file = (ftype in ("input_file", "file")) or (
+            ftype not in ("input_text", "text", "url", "textarea") and bool(AF.RESUME_UPLOAD_RE.search(label))
+        )
+        if is_file:
+            if AF.OTHER_UPLOAD_RE.search(label) and not AF.RESUME_UPLOAD_RE.search(label):
+                missing.append({"label": label, "type": ftype, "options": []})
+            continue
+        if ftype == "textarea" and AF.COVER_UPLOAD_RE.search(label):
+            continue
+        val, src = AF._identity_match(label, name, ident)
+        if val is None:
+            ja_hit = AF._match_job_answer_entry(label, job.get("answers"))
+            if ja_hit and ja_hit.get("ai_drafted") and ja_hit.get("needs_review") and not ja_hit.get("approved"):
+                continue  # tracked separately as pending_ai_reviews
+            val, src, _rev = AF._fact_or_library_match(
+                label, facts, job.get("answers"), clean_lib, job.get("custom_answers"),
+                learned_map=learned_map, ident=ident,
+            )
+        if val is None and ftype == "textarea" and CA.extra_composer(label):
+            val, src = "__composer__", "composer"
+        if val is None:
+            missing.append({
+                "label": label,
+                "type": ftype,
+                "options": [o.get("label") for o in options[:20] if o.get("label")],
+            })
+        elif options and val != "__composer__":
+            selected_opt = AF._match_option(val, options)
+            if not selected_opt and src == "default:source":
+                for cand in (job.get("source") or "", "LinkedIn", "Company Website", "Company Careers", "Job Board", "Other"):
+                    selected_opt = AF._match_option(cand, options)
+                    if selected_opt:
+                        break
+            if not selected_opt:
+                missing.append({
+                    "label": label,
+                    "type": ftype,
+                    "suggested": val,
+                    "options": [o.get("label") for o in options[:20] if o.get("label")],
+                })
+    return missing, has_consent
+
+
+def _compute_job_triage_state(d, cv_refs, facts_cache, ident_cache, learned_cache, clean_lib_cache):
+    """Canonical blocker/readiness classifier shared by all_jobs() and queue_triage_out()."""
+    ref = d.get("ref") or ""
+    status = d.get("status")
+    answers_list = d.get("answers") or []
+    questions_list = d.get("questions") or []
+    probe = d.get("form_probe") if isinstance(d.get("form_probe"), dict) else None
+    last_fill = d.get("last_fill_report") if isinstance(d.get("last_fill_report"), dict) else None
+    cleared_at = str(d.get("hand_fill_cleared_at") or "")
+    probe_at = str((probe or {}).get("probed_at") or "")
+    fill_at = str((last_fill or {}).get("at") or "")
+
+    probe_hf_active = bool(
+        probe
+        and probe.get("fill_mode") == "hand_fill"
+        and not (cleared_at and cleared_at >= probe_at)
+        and not (last_fill and last_fill.get("ok") and fill_at >= probe_at)
+    )
+    fill_hf_active = bool(
+        last_fill
+        and not last_fill.get("ok")
+        and not (cleared_at and cleared_at >= fill_at)
+    )
+    hf = bool(d.get("hand_fill_needed") or probe_hf_active or fill_hf_active)
+
+    pending_ai = sum(
+        1 for a in answers_list
+        if isinstance(a, dict) and a.get("ai_drafted") and a.get("needs_review") and not a.get("approved")
+    )
+    missing_list = []
+    has_consent = False
+    if status == "To apply" and questions_list:
+        missing_list, has_consent = _quick_missing_required(
+            d, facts_cache, ident_cache, learned_cache, clean_lib_cache
+        )
+    if not has_consent and last_fill and last_fill.get("human_gates"):
+        has_consent = any(isinstance(g, dict) and g.get("kind") == "consent" for g in last_fill["human_gates"])
+
+    needs_login = bool(
+        (probe and probe.get("needs_login"))
+        or any(isinstance(b, dict) and b.get("kind") == "login" for b in ((last_fill or {}).get("blockers") or []))
+    )
+    has_bot = bool(
+        (probe and probe.get("has_bot_gate"))
+        or any(isinstance(b, dict) and b.get("kind") == "captcha" for b in ((last_fill or {}).get("blockers") or []))
+    )
+    is_closed = bool(
+        status == "Closed"
+        or (probe and probe.get("live") is False)
+        or any(isinstance(b, dict) and b.get("kind") == "closed" for b in ((last_fill or {}).get("blockers") or []))
+    )
+
+    if status != "To apply":
+        fill_mode = "closed" if is_closed else "inactive"
+    elif hf or is_closed or has_bot:
+        fill_mode = "hand_fill"
+    elif missing_list or pending_ai:
+        fill_mode = "needs_answers"
+    elif ref in cv_refs and (d.get("apply_url") or d.get("posting_url")):
+        fill_mode = "auto_ready"
+    else:
+        fill_mode = "needs_prep"
+
+    tags = []
+    if is_closed:
+        tags.append("closed")
+    if has_bot:
+        tags.append("captcha")
+    if needs_login:
+        tags.append("login_1password")
+    if status == "To apply" and (missing_list or pending_ai):
+        tags.append("missing_fact")
+    if has_consent:
+        tags.append("consent_waiting")
+    if hf:
+        tags.append("hand_fill")
+    if status == "To apply" and fill_mode == "auto_ready" and not any(
+        t in tags for t in ("closed", "captcha", "hand_fill", "missing_fact", "login_1password")
+    ):
+        tags.append("ready")
+
+    return {
+        "hf": hf,
+        "missing_list": missing_list,
+        "pending_ai": pending_ai,
+        "has_consent": has_consent,
+        "needs_login": needs_login,
+        "has_bot": has_bot,
+        "is_closed": is_closed,
+        "fill_mode": fill_mode,
+        "blocker_tags": tags,
+    }
+
+
 def all_jobs(c, light=True):
     cv_refs, cl_refs = _tailored_index() if light else (set(), set())
+    if light:
+        facts_cache = profile_facts(c)
+        ident_cache = _setting(c, "identity", None)
+        learned_cache = _setting(c, AF.LEARNED_MAP_KEY, {}) or {}
+        if not isinstance(learned_cache, dict):
+            learned_cache = {}
+        clean_lib_cache = [
+            a for a in (answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question"))
+            if isinstance(a, dict) and (a.get("answer") or "").strip() and not a.get("needs_review")
+            and "eeo" not in str(a.get("category") or "").lower()
+        ]
     out = []
     for r in c.execute("SELECT data FROM jobs"):
         d = json.loads(r["data"])
         d["starred"] = is_starred(d)
         if light:
             ref = d.get("ref") or ""
+            answers_list = d.get("answers") or []
+            questions_list = d.get("questions") or []
             d["search"] = search_blob(d)
-            d["n_answers"] = len(d.pop("answers", []) or [])
-            d["n_custom"] = _custom_count(d.pop("custom_answers", None))
-            d["n_questions"] = len(d.get("questions") or [])
+            d["n_answers"] = len(answers_list)
+            d["n_custom"] = _custom_count(d.get("custom_answers"))
+            d["n_questions"] = len(questions_list)
             d["has_tailored_cv"] = ref in cv_refs
             d["has_cover_letter_pdf"] = ref in cl_refs
-            probe = d.get("form_probe") if isinstance(d.get("form_probe"), dict) else None
-            last_fill = d.get("last_fill_report") if isinstance(d.get("last_fill_report"), dict) else None
-            hf = bool(d.get("hand_fill_needed") or (probe and probe.get("fill_mode") == "hand_fill") or (last_fill and not last_fill.get("ok")))
-            d["hand_fill_needed"] = hf
-            if hf:
-                d["fill_mode"] = "hand_fill"
-            elif ref in cv_refs and (d.get("apply_url") or d.get("posting_url")):
-                d["fill_mode"] = "auto_ready"
-            else:
-                d["fill_mode"] = "needs_prep"
+            ts = _compute_job_triage_state(d, cv_refs, facts_cache, ident_cache, learned_cache, clean_lib_cache)
+            d["hand_fill_needed"] = ts["hf"]
+            d["missing_facts_count"] = len(ts["missing_list"])
+            d["pending_ai_reviews"] = ts["pending_ai"]
+            d["has_consent_gates"] = ts["has_consent"]
+            d["needs_login"] = ts["needs_login"]
+            d["has_bot_gate"] = ts["has_bot"]
+            d["fill_mode"] = ts["fill_mode"]
+            d["blocker_tags"] = ts["blocker_tags"]
+
+            d.pop("answers", None)
+            d.pop("custom_answers", None)
             d.pop("questions", None)
             d.pop("jd", None)
         out.append(d)
@@ -1159,6 +1371,11 @@ def job_resume_out(c, ref, client_ip=None):
 
 def tailor_job_resume_unlocked(ref, b, actor="resume-tailor", client_ip=None):
     """Tailor a per-job CV (+ optional cover letter) without holding _lock during headless Chromium PDF rendering."""
+    with _ref_lock(ref):
+        return _tailor_job_resume_locked_ref(ref, b, actor=actor, client_ip=client_ip)
+
+
+def _tailor_job_resume_locked_ref(ref, b, actor="resume-tailor", client_ip=None):
     b = dict(b or {})
     with _lock:
         c = db()
@@ -1298,6 +1515,11 @@ def _pick_ats_url(j, override_url=None):
 
 def crawl_job_ats_unlocked(ref, b, actor="ats-crawler"):
     """Fetch live status, full JD, and form questions without holding _lock during network I/O."""
+    with _ref_lock(ref):
+        return _crawl_job_ats_locked_ref(ref, b, actor=actor)
+
+
+def _crawl_job_ats_locked_ref(ref, b, actor="ats-crawler"):
     b = dict(b or {})
     with _lock:
         c = db()
@@ -1360,6 +1582,11 @@ def crawl_job_ats_unlocked(ref, b, actor="ats-crawler"):
 
 def probe_job_form_unlocked(ref, b, actor="form-probe"):
     """Pre-connect to ANY public job URL to detect real ATS, redirects, form fields, blockers & hand-fill verdict."""
+    with _ref_lock(ref):
+        return _probe_job_form_locked_ref(ref, b, actor=actor)
+
+
+def _probe_job_form_locked_ref(ref, b, actor="form-probe"):
     b = dict(b or {})
     with _lock:
         c = db()
@@ -1396,7 +1623,19 @@ def probe_job_form_unlocked(ref, b, actor="form-probe"):
             if probe.get("jd"):
                 patch["jd"] = probe["jd"]
             if probe.get("questions"):
-                patch["questions"] = probe["questions"]
+                cur_fp = j.get("form_probe") if isinstance(j.get("form_probe"), dict) else {}
+                cur_qs = j.get("questions") if isinstance(j.get("questions"), list) else []
+                strong_new = probe.get("method") in ("ats_api", "board_discovery_ats_api")
+                if cur_fp.get("method") == "live_browser_dom" and not strong_new and len(cur_qs) > len(probe["questions"]):
+                    # Preserve richer live-browser DOM schema while merging newly probed questions.
+                    merged = [dict(q) for q in cur_qs if isinstance(q, dict)]
+                    seen_l = {AF._norm(q.get("label") or q.get("q") or "") for q in merged}
+                    for nq in probe["questions"]:
+                        if isinstance(nq, dict) and AF._norm(nq.get("label") or nq.get("q") or "") not in seen_l:
+                            merged.append(nq)
+                    patch["questions"] = merged
+                else:
+                    patch["questions"] = probe["questions"]
             if probe.get("discovered_apply_url"):
                 if not j.get("posting_url") and j.get("apply_url") and j.get("apply_url") != probe["discovered_apply_url"]:
                     patch["posting_url"] = j["apply_url"]
@@ -1464,18 +1703,27 @@ def record_fill_report(c, ref, b, actor="extension"):
             reasons.append("Unmatched required '%s'" % (u.get("label") or u.get("name") or "?"))
         else:
             reasons.append("Unmatched required '%s'" % u)
+    for pa in (b.get("pending_ai_skipped") if isinstance(b.get("pending_ai_skipped"), list) else []):
+        if pa:
+            reasons.append("Unapproved AI draft left blank: %s" % pa)
     if b.get("error"):
         reasons.append(str(b["error"]))
     if not filled and not uploaded and not reasons:
         reasons.append("Autofill filled 0 fields and uploaded 0 files on %s" % (page_url or "form"))
 
     strict_ok = (b.get("ok") is not False) and not reasons
+    try:
+        raw_ws = b.get("wizard_steps")
+        wizard_steps = max(1, int(raw_ws)) if raw_ws is not None and not isinstance(raw_ws, bool) else 1
+    except (TypeError, ValueError):
+        wizard_steps = 1
     report = {
         "ok": strict_ok,
         "at": now(),
         "actor": actor,
         "url": page_url,
         "ats": str(b.get("ats") or j.get("ats") or ""),
+        "wizard_steps": wizard_steps,
         "filled_count": len(filled),
         "uploaded_count": len(uploaded),
         "failed_count": len(failed),
@@ -1491,6 +1739,49 @@ def record_fill_report(c, ref, b, actor="extension"):
         "screenshot": b.get("screenshot"),
         "submitted": False,
     }
+    # Feature 2.3: Learn strictly verified deterministic label -> (identity|fact) mappings (never fuzzy/flagged/consent/EEO/AI)
+    learned_count = 0
+    if strict_ok and filled:
+        raw_lm = _setting(c, AF.LEARNED_MAP_KEY, {})
+        learned = dict(raw_lm) if isinstance(raw_lm, dict) else {}
+        ats_name = report["ats"]
+        ts_now = now()
+        for item in filled:
+            if (
+                not isinstance(item, dict)
+                or item.get("verified") is not True
+                or item.get("ai_drafted")
+                or item.get("flagged")
+                or item.get("match_kind") in ("substring", "fuzzy")
+            ):
+                continue
+            lab = str(item.get("label") or "").strip()
+            src = str(item.get("source") or "").strip()
+            if src.startswith("learned:"):
+                src = src[len("learned:"):]
+            if not AF.can_learn_label(lab, src):
+                continue
+            nlab = AF._norm(lab)
+            t_type, t_key = src.split(":", 1)
+            t_key = t_key.strip()[:200]
+            prev = learned.get(nlab) if isinstance(learned.get(nlab), dict) else {}
+            same_target = prev.get("target_type") == t_type and prev.get("target_key") == t_key
+            hits = (int(prev.get("hits") or 0) + 1) if same_target else 1
+            learned[nlab] = {
+                "label": lab[:140],
+                "target_type": t_type,
+                "target_key": t_key,
+                "ats": ats_name,
+                "hits": hits,
+                "updated_at": ts_now,
+            }
+            learned_count += 1
+        if learned_count:
+            if len(learned) > 400:
+                keep = sorted(learned.items(), key=lambda kv: str((kv[1] or {}).get("updated_at") or ""), reverse=True)[:400]
+                learned = dict(keep)
+            _set_setting(c, AF.LEARNED_MAP_KEY, learned)
+
     patch = {
         "last_fill_report": report,
         "hand_fill_needed": not strict_ok,
@@ -1498,9 +1789,11 @@ def record_fill_report(c, ref, b, actor="extension"):
     }
     if strict_ok:
         gate_note = " (%d consent/human gates to check)" % len(human_gates) if human_gates else ""
+        step_note = (" across %d wizard steps" % wizard_steps) if wizard_steps > 1 else ""
         patch["next_action"] = "Review filled form%s and click Submit" % gate_note
-        act_msg = "Autofill READY for review (%s): attached [%s], filled & verified %d fields%s. Stopped before Submit." % (
+        act_msg = "Autofill READY for review (%s%s): attached [%s], filled & verified %d fields%s. Stopped before Submit." % (
             report["ats"] or page_url,
+            step_note,
             ", ".join(str(u.get("file") or u.get("label") or "") for u in uploaded if isinstance(u, dict)) or "none",
             len(filled),
             gate_note,
@@ -1518,7 +1811,7 @@ def record_fill_report(c, ref, b, actor="extension"):
     patch_job(c, ref, patch, actor=actor)
     add_activity(c, ref, act_msg, today_et().isoformat(), actor)
     c.commit()
-    return {"ok": strict_ok, "hand_fill_needed": not strict_ok, "reasons": reasons, "report": report, "job": job_out(c, ref)}
+    return {"ok": strict_ok, "hand_fill_needed": not strict_ok, "learned_count": learned_count, "reasons": reasons, "report": report, "job": job_out(c, ref)}
 
 
 def job_packet_out(c, ref):
@@ -1529,6 +1822,7 @@ def job_packet_out(c, ref):
     CP.annotate_jobs([j], pol)
     bundle = RES.load_tailored_bundle(RESUMES, ref)
     ans_lib = [answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question")]
+    learned_map = _setting(c, AF.LEARNED_MAP_KEY, {}) or {}
     return AF.build_packet(
         j,
         profile=CFG.profile,
@@ -1538,11 +1832,254 @@ def job_packet_out(c, ref):
         answers_lib=ans_lib,
         resume_bundle=bundle,
         cfg=CFG,
+        learned_map=learned_map,
     )
+
+
+def approve_job_answer(c, ref, b, actor="web"):
+    """Approve an AI-drafted answer (optionally with edited text) so it can enter autofill field_plan."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None, 404, {"error": "not found"}
+    b = dict(b or {})
+    answers = [dict(a) if isinstance(a, dict) else a for a in (j.get("answers") or [])]
+    idx = b.get("index")
+    target_idx = None
+    if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(answers):
+        target_idx = idx
+    elif b.get("q"):
+        want = AIA._norm(b["q"])
+        for i, a in enumerate(answers):
+            if isinstance(a, dict) and AIA._norm(a.get("q")) == want:
+                target_idx = i
+                break
+    if target_idx is None or not isinstance(answers[target_idx], dict):
+        return None, 404, {"error": "answer not found"}
+
+    item = dict(answers[target_idx])
+    if "a" in b:
+        if not isinstance(b["a"], str):
+            return None, 400, {"error": "answer text 'a' must be a string"}
+        item["a"] = b["a"].strip()
+        item["edited"] = True
+    if not (item.get("a") or "").strip():
+        return None, 400, {"error": "cannot approve an empty answer"}
+
+    # Always enforce standing profile never_say rules even on explicit approval
+    rule_hits = PR.check(item["a"], profile_rules(c))
+    if rule_hits:
+        return None, 400, {
+            "error": "Answer still violates standing profile rules: " + ", ".join(h.get("phrase") or h.get("rule") or "" for h in rule_hits),
+            "rule_hits": rule_hits,
+        }
+
+    item["needs_review"] = False
+    item["approved"] = True
+    item["approved_at"] = now()
+    item["grounding_issues"] = []
+    item.pop("review_note", None)
+    answers[target_idx] = item
+    patch_job(c, ref, {"answers": answers}, actor=actor)
+    c.commit()
+    return {"ok": True, "ref": ref, "index": target_idx, "answer": item, "job": job_out(c, ref), "packet": job_packet_out(c, ref)}, 200, None
+
+
+def sync_job_questions(c, ref, b, actor="njc-extension"):
+    """Merge live DOM discovered question LABELS (never typed values!) into job.questions and rebuild packet."""
+    j = job_out(c, ref, full=False)
+    if not j:
+        return None
+    b = dict(b or {})
+    incoming = b.get("questions") if isinstance(b.get("questions"), list) else []
+    existing = [dict(q) for q in (j.get("questions") or []) if isinstance(q, dict)]
+    by_name = {}
+    by_label = {}
+    for i, q in enumerate(existing):
+        nm = str(q.get("name") or "").strip().lower()
+        nl = AF._norm(q.get("label") or q.get("q") or "")
+        if nm:
+            by_name[nm] = i
+        if nl:
+            by_label[nl] = i
+
+    added = 0
+    for raw_q in incoming[:120]:
+        if not isinstance(raw_q, dict):
+            continue
+        # STRICT: labels & schema metadata ONLY. Never accept typed values!
+        label = AF._clean_label(raw_q.get("label") or raw_q.get("q") or "")[:280]
+        name = str(raw_q.get("name") or "").strip()[:120]
+        ftype = str(raw_q.get("type") or "input_text").strip().lower()[:40]
+        if not label and not name:
+            continue
+        if ftype in ("password", "hidden", "input_hidden", "search", "submit", "button", "reset", "image"):
+            continue
+        if OP.is_secret_label(label) or OP.is_secret_label(name):
+            continue
+        raw_opts = raw_q.get("options") if isinstance(raw_q.get("options"), list) else []
+        opts = []
+        for o in raw_opts[:60]:
+            if isinstance(o, dict):
+                ol = str(o.get("label") or o.get("text") or "").strip()[:160]
+                if ol:
+                    ov = o.get("value")
+                    opts.append({"label": ol, "value": (str(ov)[:160] if ov is not None else ol)})
+            elif isinstance(o, str) and o.strip():
+                ol = o.strip()[:160]
+                opts.append({"label": ol, "value": ol})
+        clean_q = {
+            "label": label or name,
+            "name": name,
+            "type": ftype,
+            "required": bool(raw_q.get("required")),
+        }
+        if opts:
+            clean_q["options"] = opts
+
+        nl = AF._norm(clean_q["label"])
+        nm_low = name.lower()
+        hit_idx = by_name.get(nm_low) if nm_low else None
+        if hit_idx is None and nl:
+            hit_idx = by_label.get(nl)
+        if hit_idx is not None:
+            cur = existing[hit_idx]
+            if opts and not cur.get("options"):
+                cur["options"] = opts
+            if clean_q["required"] and not cur.get("required"):
+                cur["required"] = True
+            continue
+        if len(existing) >= 200:
+            break
+        if nm_low:
+            by_name[nm_low] = len(existing)
+        if nl:
+            by_label[nl] = len(existing)
+        existing.append(clean_q)
+        added += 1
+
+    patch = {}
+    if added or existing != (j.get("questions") or []):
+        patch["questions"] = existing
+    ats_in = str(b.get("ats") or "").strip()
+    if ats_in and not j.get("ats"):
+        patch["ats"] = ats_in
+    cur_probe = dict(j.get("form_probe") or {}) if isinstance(j.get("form_probe"), dict) else {}
+    strong_api_method = cur_probe.get("method") in ("ats_api", "board_discovery_ats_api")
+    if (added or not cur_probe or cur_probe.get("fill_mode") == "needs_browser_probe") and cur_probe.get("live") is not False:
+        if not strong_api_method:
+            cur_probe["method"] = "live_browser_dom"
+            cur_probe["ok"] = True
+        cur_probe["ats"] = ats_in or cur_probe.get("ats") or j.get("ats") or "Custom"
+        cur_probe["questions_count"] = len(existing)
+        cur_probe["probed_at"] = now()
+        if cur_probe.get("fill_mode") in (None, "", "needs_browser_probe") and existing:
+            cur_probe["fill_mode"] = "auto_ready"
+        patch["form_probe"] = cur_probe
+    if patch:
+        patch_job(c, ref, patch, actor=actor)
+        c.commit()
+    return {"ok": True, "ref": ref, "added": added, "total": len(existing), "packet": job_packet_out(c, ref)}
+
+
+def queue_triage_out(c):
+    """Blocker-grouped triage across the apply queue + shared missing-fact rollup + ordered next-ready list."""
+    cv_refs, _cl_refs = _tailored_index()
+    facts = profile_facts(c)
+    ident_setting = _setting(c, "identity", None)
+    learned_map = _setting(c, AF.LEARNED_MAP_KEY, {}) or {}
+    clean_lib = [
+        a for a in (answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question"))
+        if isinstance(a, dict) and (a.get("answer") or "").strip() and not a.get("needs_review")
+        and "eeo" not in str(a.get("category") or "").lower()
+    ]
+
+    full_jobs = all_jobs(c, light=False)
+    pol = CP.company_policy(c, full_jobs, today=today_et())
+    CP.annotate_jobs(full_jobs, pol)
+
+    counts = {
+        "ready": 0,
+        "missing_fact": 0,
+        "consent_waiting": 0,
+        "login_1password": 0,
+        "captcha": 0,
+        "hand_fill": 0,
+        "needs_prep": 0,
+        "closed": 0,
+    }
+    shared_missing = {}
+    next_ready = []
+
+    for d in full_jobs:
+        st = d.get("status")
+        if st == "Closed":
+            counts["closed"] += 1
+            continue
+        if st != "To apply" or is_stretch(d) or d.get("company_paused"):
+            continue
+        ref = d.get("ref") or ""
+        ts = _compute_job_triage_state(d, cv_refs, facts, ident_setting, learned_map, clean_lib)
+        tags = ts["blocker_tags"]
+        if "closed" in tags:
+            counts["closed"] += 1
+        if "captcha" in tags:
+            counts["captcha"] += 1
+        if "login_1password" in tags:
+            counts["login_1password"] += 1
+        if "missing_fact" in tags:
+            counts["missing_fact"] += 1
+            for mf in ts["missing_list"]:
+                nlab = AF._norm(mf["label"])
+                if not nlab:
+                    continue
+                rec = shared_missing.setdefault(nlab, {
+                    "label": mf["label"],
+                    "refs": [],
+                    "options": list(mf.get("options") or []),
+                    "suggested": mf.get("suggested") or "",
+                })
+                if ref not in rec["refs"]:
+                    rec["refs"].append(ref)
+                if not rec["options"] and mf.get("options"):
+                    rec["options"] = list(mf["options"])
+        if "consent_waiting" in tags:
+            counts["consent_waiting"] += 1
+        if "hand_fill" in tags:
+            counts["hand_fill"] += 1
+        if "ready" in tags:
+            counts["ready"] += 1
+            next_ready.append({
+                "ref": ref,
+                "company": d.get("company"),
+                "role": d.get("role"),
+                "ats": d.get("ats"),
+                "fit_score": d.get("fit_score"),
+                "apply_url": d.get("apply_url") or d.get("posting_url") or "",
+                "posting_url": d.get("posting_url") or "",
+                "has_consent_gates": ts["has_consent"],
+            })
+        elif ts["fill_mode"] == "needs_prep":
+            counts["needs_prep"] += 1
+
+    ranked_missing = sorted(
+        (dict(v, count=len(v["refs"])) for v in shared_missing.values()),
+        key=lambda x: (-x["count"], x["label"]),
+    )[:25]
+    return {
+        "counts": counts,
+        "shared_missing_facts": ranked_missing,
+        "next_ready": next_ready[:40],
+        "learned_mappings_count": len(learned_map),
+    }
 
 
 def draft_job_answers_unlocked(ref, b=None, actor="ai-draft"):
     """Pre-scan open-ended form questions on `ref` (plus optional live DOM questions) and draft grounded AI answers."""
+    with _ref_lock(ref):
+        return _draft_job_answers_locked_ref(ref, b=b, actor=actor)
+
+
+def _draft_job_answers_locked_ref(ref, b=None, actor="ai-draft"):
     b = dict(b or {})
     with _lock:
         c = db()
@@ -1591,7 +2128,9 @@ def draft_job_answers_unlocked(ref, b=None, actor="ai-draft"):
                 qn = AIA._norm(d_item["q"])
                 if qn in by_norm:
                     old_item = existing_answers[by_norm[qn]]
-                    if force or not (old_item.get("a") or "").strip():
+                    # Never clobber hand-written, human-edited, or approved answers even when force=True
+                    is_protected = (not old_item.get("ai_drafted")) or bool(old_item.get("edited")) or bool(old_item.get("approved_at"))
+                    if (not (old_item.get("a") or "").strip()) or (force and not is_protected):
                         existing_answers[by_norm[qn]] = d_item
                         added_or_updated += 1
                 else:
@@ -1620,7 +2159,12 @@ def draft_job_answers_unlocked(ref, b=None, actor="ai-draft"):
 
 
 def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
-    """One-call deep prep: live ATS/form probe -> tailored CV + Cover Letter PDFs -> custom answers -> autofill packet."""
+    """One-call deep prep (serialized per ref): live ATS/form probe -> tailored CV + CL PDFs -> AI answers -> packet."""
+    with _ref_lock(ref):
+        return _prepare_job_full_locked_ref(ref, b, actor=actor, client_ip=client_ip)
+
+
+def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
     b = dict(b or {})
     with _lock:
         c = db()
@@ -1632,18 +2176,19 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
             c.close()
 
     crawl_res = None
-    live_state = None
+    stored_probe = j.get("form_probe") if isinstance(j.get("form_probe"), dict) else None
+    live_state = stored_probe.get("live") if stored_probe else None
     if b.get("crawl", True):
-        if b.get("force_crawl") or not (j.get("jd") and j.get("questions") and j.get("form_probe")):
+        if b.get("force_crawl") or not (j.get("jd") and j.get("questions") and stored_probe):
             crawl_res = probe_job_form_unlocked(ref, {"close_if_gone": bool(b.get("close_if_gone"))}, actor=actor)
             live_state = crawl_res.get("live") if isinstance(crawl_res, dict) else None
-            if live_state is False:
-                with _lock:
-                    c = db()
-                    try:
-                        return {"ref": ref, "live": False, "crawl": crawl_res, "job": job_out(c, ref)}
-                    finally:
-                        c.close()
+    if live_state is False:
+        with _lock:
+            c = db()
+            try:
+                return {"ref": ref, "ok": False, "blocked": True, "live": False, "live_status": "closed", "crawl": crawl_res or stored_probe, "job": job_out(c, ref)}
+            finally:
+                c.close()
 
     with _lock:
         c = db()
@@ -1682,12 +2227,13 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
             c.close()
 
     errors = []
+    warnings = []
     if resume_res and resume_res.get("pdf_error"):
         errors.append("CV PDF failed: " + str(resume_res["pdf_error"]))
     if resume_res and resume_res.get("cover_letter_pdf_error"):
         errors.append("Cover letter PDF failed: " + str(resume_res["cover_letter_pdf_error"]))
     if ai_res and ai_res.get("llm_error"):
-        errors.append("AI draft fallback: " + str(ai_res["llm_error"]))
+        warnings.append("AI draft fallback: " + str(ai_res["llm_error"]))
     if packet and packet.get("hand_fill_needed") and packet.get("hand_fill_reasons"):
         errors.extend(packet["hand_fill_reasons"])
 
@@ -1704,6 +2250,7 @@ def prepare_job_full_unlocked(ref, b, actor="auto-prep", client_ip=None):
         "live_checked": bool(crawl_res),
         "live_status": ("live" if live_state is True else "closed" if live_state is False else "unchecked"),
         "errors": errors,
+        "warnings": warnings,
         "crawl": crawl_res,
         "resume": resume_res,
         "ai_answers": ai_res,
@@ -1757,6 +2304,10 @@ def patch_job(c, ref, body, actor="web"):
     elif body.get("status") == "Closed" and d.get("status") != "Closed":
         body.setdefault("closed_at", now_et())
         body.setdefault("status_before_close", d.get("status") or "To apply")
+    if body.pop("clear_hand_fill", False):
+        body["hand_fill_needed"] = False
+        body["hand_fill_reason"] = ""
+        body["hand_fill_cleared_at"] = now()
     if "starred" in body:
         sv = body["starred"]
         body["starred"] = sv is True or sv == 1 or (isinstance(sv, str) and sv.strip().lower() in ("true", "1", "yes"))
@@ -2123,8 +2674,8 @@ class H(BaseHTTPRequestHandler):
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 40 * 1024 * 1024:
-            raise ValueError("too large")
+        if n < 0 or n > 40 * 1024 * 1024:
+            raise ValueError("invalid Content-Length")
         raw = self.rfile.read(n) if n else b""
         return json.loads(raw or b"{}")
 
@@ -2244,6 +2795,41 @@ class H(BaseHTTPRequestHandler):
                 st = OP.status(CFG.identity_vault, probe_vault=probe)
                 st["client_sync_command"] = OP.client_sync_command(self._server_base_url(), CFG.identity_vault)
                 return self.send(200, st)
+            m_op = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/onepassword$", p)
+            if m_op:
+                # Read job & identity briefly under _lock, then run `op` subprocesses UNLOCKED so server never stalls!
+                with _lock:
+                    c = db()
+                    try:
+                        j = job_out(c, m_op.group(1), full=False)
+                        ident_setting = _setting(c, "identity", None) if j else None
+                    finally:
+                        c.close()
+                if not j:
+                    return self.send(404, {"error": "not found"})
+                ident = AF.build_identity_map(j, CFG.profile, ident_setting, cfg=CFG)
+                target_url = j.get("apply_url") or j.get("posting_url") or ""
+                logins = OP.find_portal_logins(target_url, j.get("company") or "", vault_name=None)
+                probe = j.get("form_probe") if isinstance(j.get("form_probe"), dict) else {}
+                base_url = CFG.public_url or self._server_base_url()
+                op_st = OP.status(vault_name=CFG.identity_vault, probe_vault=False)
+                return self.send(200, {
+                    "ref": j["ref"],
+                    "vault": CFG.identity_vault,
+                    "name_mode": ident["name_mode"],
+                    "identity": ident["onepassword_identity"],
+                    "portal_domain": logins.get("portal_domain") or (urlparse(target_url).hostname or "").lower(),
+                    "needs_login": bool(probe.get("needs_login")),
+                    "portal_logins": logins,
+                    "op_status": {
+                        "installed": op_st["installed"],
+                        "mode": op_st["mode"],
+                        "headless_ready": op_st["headless_ready"],
+                        "version": op_st["version"],
+                    },
+                    "client_sync_command": OP.client_sync_command(base_url, CFG.identity_vault),
+                    "check_login_command": OP.check_login_command(base_url, j["ref"], CFG.identity_vault),
+                })
             with _lock:
                 c = db()
                 try:
@@ -2289,20 +2875,16 @@ class H(BaseHTTPRequestHandler):
         if m:
             j = job_out(c, m.group(1))
             return self.send(200, j) if j else self.send(404, {"error": "not found"})
-        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/onepassword$", p)
-        if m:
-            j = job_out(c, m.group(1), full=False)
-            if not j:
-                return self.send(404, {"error": "not found"})
-            ident = AF.build_identity_map(j, CFG.profile, _setting(c, "identity", None), cfg=CFG)
-            logins = OP.find_portal_logins(j.get("apply_url") or j.get("posting_url"), j.get("company") or "")
-            return self.send(200, {
-                "ref": j["ref"],
-                "vault": CFG.identity_vault,
-                "name_mode": ident["name_mode"],
-                "identity": ident["onepassword_identity"],
-                "portal_logins": logins,
-            })
+        if p == "/api/queue/triage":
+            return self.send(200, queue_triage_out(c))
+        if p == "/api/learned-mappings":
+            raw_lm = _setting(c, AF.LEARNED_MAP_KEY, {})
+            lm = raw_lm if isinstance(raw_lm, dict) else {}
+            items = sorted(
+                [{"key": k, **v} for k, v in lm.items() if isinstance(v, dict)],
+                key=lambda x: (-int(x.get("hits") or 0), x.get("label") or ""),
+            )
+            return self.send(200, {"count": len(items), "mappings": items})
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/ics$", p)
         if m:
             j = job_out(c, m.group(1), full=False)
@@ -2480,11 +3062,11 @@ class H(BaseHTTPRequestHandler):
             # Pushed by builder/onepassword_sync.py running on a desktop client with biometric 1Password.
             clean_fields = []
             for f in b["fields"]:
-                if not isinstance(f, dict):
+                if not isinstance(f, dict) or OP.is_secret_field(f):
                     continue
                 lab = str(f.get("label") or "").strip()
                 val = str(f.get("value") or "").strip()
-                if not lab or not val or OP.SECRET_LABEL_RE.search(lab):
+                if not lab or not val:
                     continue
                 clean_fields.append({"label": lab, "value": val, "section": str(f.get("section") or "").strip()})
             identities = b.get("identities") if isinstance(b.get("identities"), list) else []
@@ -2589,10 +3171,17 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": not hits, "hits": hits})
         if p == "/api/profile/facts" and method == "POST":
             fact = dict(b)
+            cleaned_fact = PR.clean_fact(fact, source="app")
+            if not cleaned_fact:
+                return self.send(400, {"error": "expected {\"q\": \"...\", \"a\": \"...\"}"})
+            if OP.is_secret_label(cleaned_fact["q"]) or OP.is_secret_value(cleaned_fact["a"]):
+                return self.send(400, {
+                    "error": "Refusing to store secret-looking fact %r. Keep passwords, PINs, tokens, and SSNs in 1Password only." % cleaned_fact["q"]
+                })
             if not fact.get("confirmed"):
                 fact["confirmed"] = today_et().isoformat()
             _set_setting(c, PR.FACTS_KEY, PR.upsert_fact(_setting(c, PR.FACTS_KEY, []), fact))
-            c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "profile fact", "", str(fact.get("q") or fact.get("question") or "")[:2000], actor))
+            c.execute("INSERT INTO history(ref,ts,field,old,new,actor) VALUES(?,?,?,?,?,?)", ("", now(), "profile fact", "", cleaned_fact["q"][:2000], actor))
             c.commit()
             warn = _maybe_refresh_user_md(c)
             resp = {"facts": profile_facts(c)}
@@ -2644,14 +3233,54 @@ class H(BaseHTTPRequestHandler):
         if m and method == "POST":
             r = record_fill_report(c, m.group(1), b, actor=actor)
             return self.send(200, r) if r else self.send(404, {"error": "not found"})
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/answers/approve$", p)
+        if m and method == "POST":
+            res_ap, st_code, err_obj = approve_job_answer(c, m.group(1), b, actor=actor)
+            return self.send(st_code, res_ap if res_ap is not None else err_obj)
+        m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)/questions/sync$", p)
+        if m and method == "POST":
+            r = sync_job_questions(c, m.group(1), b, actor=actor)
+            return self.send(200, r) if r else self.send(404, {"error": "not found"})
+        if p == "/api/learned-mappings/clear" and method == "POST":
+            lm = dict(_setting(c, AF.LEARNED_MAP_KEY, {}) or {})
+            if b.get("all"):
+                lm = {}
+            elif b.get("key"):
+                lm.pop(str(b["key"]).strip(), None)
+                lm.pop(AF._norm(b["key"]), None)
+            _set_setting(c, AF.LEARNED_MAP_KEY, lm)
+            c.commit()
+            return self.send(200, {"ok": True, "count": len(lm)})
         if p == "/api/settings" and method in ("POST", "PATCH"):
-            if "identity" in b and isinstance(b["identity"], dict):
+            if not isinstance(b, dict):
+                return self.send(400, {"error": "expected JSON object"})
+            for k, v in b.items():
+                if OP.is_secret_label(k) or (isinstance(v, str) and OP.is_secret_value(v)):
+                    return self.send(400, {
+                        "error": "Refusing to store secret-looking setting %r. Keep secrets in 1Password only." % k
+                    })
+            if "identity" in b:
+                if not isinstance(b["identity"], dict):
+                    return self.send(400, {"error": "identity setting must be an object"})
                 for f in b["identity"].get("fields") or []:
                     if OP.is_secret_field(f):
                         lab = str(f.get("label") or f.get("type") or "secret").strip()
                         return self.send(400, {
                             "error": "Refusing to store secret-looking identity field %r. Keep passwords, PINs, tokens, and SSNs in 1Password only." % lab
                         })
+            if PR.FACTS_KEY in b:
+                if not isinstance(b[PR.FACTS_KEY], list):
+                    return self.send(400, {"error": "profile_facts must be a list"})
+                for f in b[PR.FACTS_KEY]:
+                    cf = PR.clean_fact(f, source="app") if isinstance(f, dict) else None
+                    if cf and (OP.is_secret_label(cf["q"]) or OP.is_secret_value(cf["a"])):
+                        return self.send(400, {
+                            "error": "Refusing to store secret-looking fact %r in settings." % cf["q"]
+                        })
+            if PR.RULES_KEY in b and not isinstance(b[PR.RULES_KEY], list):
+                return self.send(400, {"error": "profile_rules must be a list"})
+            if AF.LEARNED_MAP_KEY in b and not isinstance(b[AF.LEARNED_MAP_KEY], dict):
+                return self.send(400, {"error": "learned_label_map must be an object"})
             touched_user_md = False
             for k, v in b.items():
                 c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))

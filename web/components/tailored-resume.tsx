@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { AlertTriangleIcon, CheckCircle2Icon, ChevronDownIcon, DownloadIcon, FolderOpenIcon, RefreshCwIcon, SparklesIcon, ZapIcon } from "lucide-react"
+import { AlertTriangleIcon, CheckCircle2Icon, ChevronDownIcon, DownloadIcon, FolderOpenIcon, KeyRoundIcon, RefreshCwIcon, SparklesIcon, ZapIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { CopyButton } from "@/components/job-bits"
@@ -13,7 +13,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { api, hasAutofillExtension, launchExtensionApply, refreshAll, safeUrl, useJobPacket, useJobResume } from "@/lib/api"
+import { api, firstSafeUrl, hasAutofillExtension, launchExtensionApply, refreshAll, useJobOnePassword, useJobPacket, useJobResume } from "@/lib/api"
 import type { JobDetail, JobResumeInfo, RevealResult } from "@/lib/types"
 
 const STYLES = ["clean-blue", "cyber-cyan", "minimal-ats"] as const
@@ -29,6 +29,7 @@ export function TailoredResumeCard({
 }) {
   const { data: resume } = useJobResume(job.ref)
   const { data: packet } = useJobPacket(job.ref)
+  const { data: opJob } = useJobOnePassword(job.ref)
   const [busy, setBusy] = React.useState<string | null>(null)
   const [styleChoice, setStyleChoice] = React.useState<{ ref: string; value: string } | null>(null)
   const [withCover, setWithCover] = React.useState(true)
@@ -36,14 +37,17 @@ export function TailoredResumeCard({
   const [quickAns, setQuickAns] = React.useState<Record<string, string>>({})
   const [extReady, setExtReady] = React.useState(false)
   const [prepErrors, setPrepErrors] = React.useState<string[]>([])
+  const mountedRef = React.useRef(true)
 
   React.useEffect(() => {
+    mountedRef.current = true
     const check = () => setExtReady(hasAutofillExtension())
     check()
     window.addEventListener("njc-extension-ready", check)
     window.postMessage({ type: "NJC_EXT_PING" }, window.location.origin)
     const t = window.setTimeout(check, 600)
     return () => {
+      mountedRef.current = false
       window.removeEventListener("njc-extension-ready", check)
       window.clearTimeout(t)
     }
@@ -52,7 +56,7 @@ export function TailoredResumeCard({
   const style = styleChoice?.ref === job.ref ? styleChoice.value : resume?.style || "clean-blue"
   const draftKey = `${job.ref}:${resume?.updated_at ?? ""}`
   const draftMd = draft?.key === draftKey ? draft.value : resume?.markdown ?? ""
-  const applyUrl = safeUrl(job.apply_url || job.posting_url)
+  const applyUrl = firstSafeUrl(job.apply_url, job.posting_url)
   const revealLabel = resume?.reveal_label || "Show in folder"
   const activeFile = resume?.pdf_file || resume?.md_file || ""
   const displayPath = resume?.client_path || resume?.pdf_path || resume?.md_path || ""
@@ -165,6 +169,7 @@ export function TailoredResumeCard({
         live?: boolean
         live_status?: string
         errors?: string[]
+        warnings?: string[]
         crawl?: { ats?: string; closed_reason?: string; questions_count?: number; fill_mode?: string; hand_fill_reasons?: string[] }
         resume?: JobResumeInfo
         ai_answers?: { count?: number; used_llm?: boolean; model?: string; llm_error?: string }
@@ -182,12 +187,20 @@ export function TailoredResumeCard({
           reveal: false,
         },
       })
-      const errs = [...(r.errors || [])]
-      if (r.resume?.pdf_error) errs.push(`CV PDF failed: ${r.resume.pdf_error}`)
-      if (r.resume?.cover_letter_pdf_error) errs.push(`Cover letter PDF failed: ${r.resume.cover_letter_pdf_error}`)
-      setPrepErrors(errs)
+      const errs = [...(r.errors || [])].filter((e) => !/^AI draft fallback:/i.test(e))
+      if (r.resume?.pdf_error && !errs.some((e) => e.includes(r.resume!.pdf_error!))) {
+        errs.push(`CV PDF failed: ${r.resume.pdf_error}`)
+      }
+      if (r.resume?.cover_letter_pdf_error && !errs.some((e) => e.includes(r.resume!.cover_letter_pdf_error!))) {
+        errs.push(`Cover letter PDF failed: ${r.resume.cover_letter_pdf_error}`)
+      }
+      if (mountedRef.current) setPrepErrors(errs)
       await refreshAll()
+      if (!mountedRef.current) return
 
+      if (r.warnings?.length) {
+        toast.warning(r.warnings[0])
+      }
       if (r.live === false) {
         toast.error(`STOPPED — Posting appears gone: ${r.crawl?.closed_reason || "closed"}`)
         return
@@ -197,7 +210,7 @@ export function TailoredResumeCard({
         return
       }
 
-      const targetUrl = safeUrl(r.packet?.apply_url || applyUrl)
+      const targetUrl = firstSafeUrl(r.packet?.apply_url, job.apply_url, job.posting_url)
       if (!autoLaunch) {
         const qn = r.crawl?.questions_count ? `, ${r.crawl.questions_count} form fields` : ""
         const cl = r.resume?.cover_letter?.pdf_file ? " + Cover PDF" : ""
@@ -219,6 +232,7 @@ export function TailoredResumeCard({
       onApply?.()
       if (extReady) {
         const launch = await launchExtensionApply({ ref: job.ref, applyUrl: targetUrl, prepareFirst: false })
+        if (!mountedRef.current) return
         if (launch.ok) {
           toast.success(`Launched ${job.company} — Extension is attaching CV + Cover Letter & autofilling!`)
           return
@@ -227,10 +241,10 @@ export function TailoredResumeCard({
       } else {
         toast(`CV + Cover Letter ready! Opening ${job.company} (install the Extension in Settings → 1Password & Autofill for 1-click fill).`)
       }
-      window.open(targetUrl, "_blank", "noopener")
+      window.open(targetUrl, "_blank", "noopener,noreferrer")
     } catch {
     } finally {
-      setBusy(null)
+      if (mountedRef.current) setBusy(null)
     }
   }
 
@@ -251,12 +265,28 @@ export function TailoredResumeCard({
 
   const clearHandFillFlag = async () => {
     setBusy("clear-hf")
+    setPrepErrors([])
     try {
       await api(`/api/jobs/${encodeURIComponent(job.ref)}`, {
         method: "PATCH",
-        body: { hand_fill_needed: false, hand_fill_reason: "" },
+        body: { hand_fill_needed: false, hand_fill_reason: "", clear_hand_fill: true },
       })
       toast("Cleared Hand Fill flag")
+      await refreshAll()
+    } catch {
+    } finally {
+      if (mountedRef.current) setBusy(null)
+    }
+  }
+
+  const approveAiDraft = async (q: string) => {
+    setBusy("approve-ai")
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.ref)}/answers/approve`, {
+        method: "POST",
+        body: { q },
+      })
+      toast.success("Approved AI draft for autofill")
       await refreshAll()
     } catch {
     } finally {
@@ -268,6 +298,7 @@ export function TailoredResumeCard({
   const guard = resume?.guard
   const readiness = packet?.readiness
   const missing = packet?.missing_facts ?? []
+  const pendingAiReviews = packet?.pending_ai_reviews ?? []
   const ruleWarnings = packet?.rule_warnings ?? []
   const humanGates = (packet?.human_gates ?? []).filter((g) => g.kind !== "submit")
   const handFillNeeded = Boolean(packet?.hand_fill_needed || job.hand_fill_needed || prepErrors.length > 0)
@@ -275,6 +306,39 @@ export function TailoredResumeCard({
   const lastFill = packet?.last_fill_report || job.last_fill_report
   const opIdent = packet?.onepassword_identity || job.onepassword_identity || ""
   const nameMode = packet?.identity?.name_mode
+  const opMatches = opJob?.portal_logins?.matches ?? []
+  const showPortalLoginCard = Boolean(
+    opMatches.length > 0 ||
+      opJob?.needs_login ||
+      packet?.form_probe?.needs_login ||
+      handFillReasons.some((r) => /login|sign-?in|1password/i.test(r))
+  )
+
+  const actionButtons = (
+    <div className={compact ? "flex flex-wrap items-center gap-2" : "flex flex-wrap items-center justify-end gap-2"}>
+      <Button size="sm" variant="outline" onClick={probeForm} disabled={!!busy} title="Pre-connect to the live job URL to inspect ATS & form fields">
+        <RefreshCwIcon className="size-3.5" />
+        {busy === "probe" ? "Probing…" : "Probe form"}
+      </Button>
+      <Button size="sm" variant="outline" onClick={draftAiAnswers} disabled={!!busy} title="Pre-scan open-ended form questions and draft grounded answers from your CV">
+        <SparklesIcon className="size-3.5" />
+        {busy === "ai" ? "Drafting AI…" : "Draft AI answers"}
+      </Button>
+      <Button size="sm" variant="outline" onClick={() => prepareAndApply(false)} disabled={!!busy}>
+        <SparklesIcon className="size-3.5" />
+        {busy === "prepare" ? "Building…" : resume?.tailored ? "Rebuild CV+CL" : "Prepare CV+CL"}
+      </Button>
+      <Button
+        size={compact ? "sm" : "default"}
+        className="px-4 font-bold"
+        onClick={() => prepareAndApply(true)}
+        disabled={!!busy || applyUrl === "#"}
+      >
+        <ZapIcon className="size-4" />
+        {busy === "apply" ? "Preparing & Launching…" : extReady ? "Prepare & Autofill ↗" : "Prepare & Apply ↗"}
+      </Button>
+    </div>
+  )
 
   return (
     <Card size={compact ? "sm" : undefined} className={handFillNeeded ? "border-destructive/50" : undefined}>
@@ -310,34 +374,11 @@ export function TailoredResumeCard({
           One click probes the live ATS form, builds tailored CV + Cover Letter PDFs off your shared NAS resumes folder, and autofills to Review.
           {resume?.is_example && " Using example master.md: add yours in Data & API."}
         </CardDescription>
-        <CardAction>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button size="sm" variant="outline" onClick={probeForm} disabled={!!busy} title="Pre-connect to the live job URL to inspect ATS & form fields">
-              <RefreshCwIcon className="size-3.5" />
-              {busy === "probe" ? "Probing…" : "Probe form"}
-            </Button>
-            <Button size="sm" variant="outline" onClick={draftAiAnswers} disabled={!!busy} title="Pre-scan open-ended form questions and draft grounded answers from your CV">
-              <SparklesIcon className="size-3.5" />
-              {busy === "ai" ? "Drafting AI…" : "Draft AI answers"}
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => prepareAndApply(false)} disabled={!!busy}>
-              <SparklesIcon className="size-3.5" />
-              {busy === "prepare" ? "Building…" : resume?.tailored ? "Rebuild CV+CL" : "Prepare CV+CL"}
-            </Button>
-            <Button
-              size="default"
-              className="px-4 font-bold"
-              onClick={() => prepareAndApply(true)}
-              disabled={!!busy || applyUrl === "#"}
-            >
-              <ZapIcon className="size-4" />
-              {busy === "apply" ? "Preparing & Launching…" : extReady ? "Prepare & Autofill ↗" : "Prepare & Apply ↗"}
-            </Button>
-          </div>
-        </CardAction>
+        {!compact && <CardAction>{actionButtons}</CardAction>}
       </CardHeader>
 
       <CardContent className="flex flex-col gap-3">
+        {compact && actionButtons}
         {/* LOUD HAND-FILL / ERROR DIAGNOSTIC BANNER */}
         {handFillNeeded && (
           <Alert variant="destructive">
@@ -467,6 +508,7 @@ export function TailoredResumeCard({
               <button
                 key={s}
                 type="button"
+                aria-pressed={s === style}
                 onClick={() => setStyleChoice({ ref: job.ref, value: s })}
                 className={
                   s === style
@@ -490,6 +532,68 @@ export function TailoredResumeCard({
             </span>
           )}
         </div>
+
+        {/* FEATURE 2.6: 1PASSWORD PORTAL LOGIN CARD (TITLES & SAFE OP HINT ONLY, NEVER PASSWORDS!) */}
+        {showPortalLoginCard && opJob && (
+          <div className="flex flex-col gap-1.5 rounded-lg border border-info/40 bg-info/5 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-semibold text-info">
+                <KeyRoundIcon className="size-3.5 shrink-0" />
+                1Password Portal Login ({opJob.portal_domain || job.ats || "portal"} · vault {opJob.vault})
+              </span>
+              <span className="font-mono text-[11px] text-muted-foreground">Passwords stay in local 1Password</span>
+            </div>
+            {opMatches.length > 0 ? (
+              <div className="flex flex-col gap-1">
+                {opMatches.slice(0, 3).map((m, idx) => (
+                  <div key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-card/60 px-2 py-1">
+                    <div className="min-w-0 truncate">
+                      <b className="text-foreground">{m.title}</b>
+                      {m.vault && <span className="ml-1.5 font-mono text-muted-foreground">({m.vault})</span>}
+                    </div>
+                    {m.op_hint && <CopyButton text={m.op_hint} label="Copy op hint" size="xs" />}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                <span>
+                  Unlock 1Password in your browser to sign in{opJob.portal_domain ? ` on ${opJob.portal_domain}` : ""}.
+                </span>
+                {opJob.check_login_command && <CopyButton text={opJob.check_login_command} label="Copy check-login CLI" size="xs" />}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* FEATURE 2.2: FLAGGED AI DRAFTS HELD OUT OF AUTOFILL UNTIL ACCEPTED */}
+        {!!pendingAiReviews.length && (
+          <div className="flex flex-col gap-2 rounded-lg border border-warning/45 bg-warning/5 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <b className="text-warning">
+                AI Drafts Held For Grounding Review ({pendingAiReviews.length}) — excluded from autofill until accepted
+              </b>
+            </div>
+            {pendingAiReviews.map((pr, idx) => (
+              <div key={idx} className="flex flex-wrap items-start justify-between gap-2 border-t border-warning/20 pt-2 first:border-t-0 first:pt-0">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-foreground">{pr.q || pr.label}</div>
+                  {!!pr.issues?.length && (
+                    <div className="mt-0.5 text-warning">{pr.issues.join(" · ")}</div>
+                  )}
+                </div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={!!busy}
+                  onClick={() => approveAiDraft(pr.q || pr.label)}
+                >
+                  Approve for autofill
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* RULE WARNINGS & TRUTH GUARD */}
         {guard && !guard.ok && (
@@ -565,8 +669,9 @@ export function TailoredResumeCard({
                       <button
                         key={opt}
                         type="button"
+                        disabled={!!busy}
                         onClick={() => saveFact(m.label, opt)}
-                        className="rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] hover:border-mint hover:text-mint"
+                        className="rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] hover:border-mint hover:text-mint disabled:opacity-50"
                       >
                         {opt}
                       </button>

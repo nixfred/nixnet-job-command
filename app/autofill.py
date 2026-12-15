@@ -23,7 +23,10 @@ import re
 from urllib.parse import quote
 
 import custom_answers as CA
+import onepassword as OP
 import profile_rules as PR
+
+LEARNED_MAP_KEY = "learned_label_map"
 import user_md as UMD
 
 
@@ -32,10 +35,11 @@ LEGAL_NAME_ATS = ("workday", "google", "microsoft", "github", "oracle", "taleo",
 
 # Human-only gates: never auto-check or auto-accept (includes anti-bot "I am a human" attestations).
 CONSENT_RE = re.compile(
-    r"privacy|consent|certify|acknowledg|declar|arbitration|background\s+check|"
+    r"privacy|consent|certify|acknowledg|\bdeclar(e|ation|ing)\b|arbitration|background\s+check|"
     r"terms\s+(of|and)|data\s+processing|gdpr|ccpa|agree\s+to|at-will|ai\s+in\s+evaluating|"
     r"automated\s+decision|non-?compete|post-?employment|sanctions|export\s+control|"
-    r"human\s+being|automated\s+program",
+    r"human\s+being|automated\s+program|criminal|felony|conviction|"
+    r"i\s+(certify|agree|confirm|attest|understand|declare)|are\s+you\s+an?\s+ai|using\s+ai\s+to\s+complete",
     re.I,
 )
 
@@ -43,13 +47,22 @@ CONSENT_RE = re.compile(
 VOLUNTARY_EEO_RE = re.compile(
     r"\b(gender|sex|race|ethnic|hispanic|latino|latina|latinx|veteran|protected\s+veteran|"
     r"disability|disabled|pronouns?|sexual\s+orientation|lgbtq|transgender|eeo|eeoc|ofccp|"
-    r"demographic|self-?identif)\b",
+    r"demographic|self-?identif|voluntary\s+self-?disclosure)\b",
     re.I,
 )
 
 # File upload inputs.
 RESUME_UPLOAD_RE = re.compile(r"\b(resume|cv|curriculum\s+vitae)\b", re.I)
 COVER_UPLOAD_RE = re.compile(r"\bcover\s+letter\b", re.I)
+OTHER_UPLOAD_RE = re.compile(
+    r"\b(transcript|portfolio|work\s+sample|writing\s+sample|photo|headshot|certificate|reference|additional\s+doc)\b",
+    re.I,
+)
+SAFE_LEARNABLE_IDENTITY_KEYS = frozenset((
+    "first_name", "middle_name", "last_name", "suffix", "full_name", "legal_name",
+    "preferred_name", "email", "phone", "address", "city", "state", "zip", "country",
+    "location", "job_title", "website", "portfolio", "linkedin", "github",
+))
 
 # Clean trailing required markers (`*`, `(required)`, `[required]`) before matching labels.
 LABEL_CLEAN_RE = re.compile(r"(?:\s*\*+\s*|\s*\((?:required|optional)\)\s*|\s*\[(?:required|optional)\]\s*)+$", re.I)
@@ -282,40 +295,139 @@ def _identity_match(label, name, ident):
     return None, None
 
 
-def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answers):
-    """Look up a non-identity question across job.answers -> confirmed facts -> topic rules -> library -> custom_answers."""
+def _norm_options(options):
+    """Normalize raw options (dict or plain string) into [{'label': ..., 'value': ...}]."""
+    out = []
+    for o in options or []:
+        if isinstance(o, dict):
+            lab = str(o.get("label") or o.get("text") or "").strip()
+            val = o.get("value")
+            if lab or val is not None:
+                out.append({"label": lab or str(val), "value": val if val is not None else lab})
+        elif isinstance(o, str) and o.strip():
+            s = o.strip()
+            out.append({"label": s, "value": s})
+    return out
+
+
+def can_learn_label(label, source):
+    """Return True if a verified fill's label -> source mapping is safe to learn for reuse.
+
+    Strictly forbids learning voluntary EEO, legal consent, secret-looking labels, AI drafts,
+    non-allowlisted identity keys, or job-specific essays.
+    """
+    lab = _clean_label(label)
+    src = str(source or "").strip()
+    n = _norm(lab)
+    if not lab or len(n) < 3 or len(n) > 140:
+        return False
+    if VOLUNTARY_EEO_RE.search(lab) or CONSENT_RE.search(lab) or OP.is_secret_label(lab):
+        return False
+    if src.startswith("identity:"):
+        t_key = src.split(":", 1)[1].strip()
+        return t_key in SAFE_LEARNABLE_IDENTITY_KEYS
+    if src.startswith("fact:"):
+        t_key = src.split(":", 1)[1].strip()
+        if not t_key or VOLUNTARY_EEO_RE.search(t_key) or CONSENT_RE.search(t_key) or OP.is_secret_label(t_key):
+            return False
+        return True
+    return False
+
+
+def resolve_learned_mapping(label, learned_map, ident, facts):
+    """Look up a previously learned verified label mapping (strictly re-checking safety guards)."""
+    if not isinstance(learned_map, dict) or not learned_map:
+        return None, None
+    lab = _clean_label(label)
+    if not lab or VOLUNTARY_EEO_RE.search(lab) or CONSENT_RE.search(lab) or OP.is_secret_label(lab):
+        return None, None
+    rec = learned_map.get(_norm(lab))
+    if not isinstance(rec, dict):
+        return None, None
+    t_type = rec.get("target_type")
+    t_key = str(rec.get("target_key") or "").strip()
+    if not t_key or VOLUNTARY_EEO_RE.search(t_key) or CONSENT_RE.search(t_key) or OP.is_secret_label(t_key):
+        return None, None
+    if t_type == "identity":
+        if t_key not in SAFE_LEARNABLE_IDENTITY_KEYS:
+            return None, None
+        val = (ident or {}).get(t_key)
+        if isinstance(val, str) and val.strip():
+            return val.strip(), "learned:identity:" + t_key
+    elif t_type == "fact":
+        want = _norm(t_key)
+        for f in facts or []:
+            if not isinstance(f, dict):
+                continue
+            fq = str(f.get("q") or "").strip()
+            fa = str(f.get("a") or "").strip()
+            if fa and (fq == t_key or (want and _norm(fq) == want)):
+                return fa, "learned:fact:" + fq
+    return None, None
+
+
+def _match_job_answer_entry(label, job_answers):
+    """Return the raw matching job_answer dict for `label` (exact match pass FIRST, then >=12-char substring)."""
     q_norm = _norm(label)
     if not q_norm:
-        return None, None, False
-
-    # 1. Job-specific answers already reviewed or AI-drafted on this role
+        return None
     for a in job_answers or []:
         if not isinstance(a, dict) or not (a.get("a") or "").strip():
             continue
-        aq = _norm(a.get("q"))
-        if aq == q_norm or (len(q_norm) >= 12 and len(aq) >= 12 and (q_norm in aq or aq in q_norm)):
-            src_tag = "ai_draft" if a.get("ai_drafted") else "job_answer"
-            return str(a["a"]).strip(), src_tag, bool(a.get("needs_review"))
-    # Flexible "Why <Company> / Why this role?" match against AI-drafted job answers
+        if _norm(a.get("q")) == q_norm:
+            return a
+    if len(q_norm) >= 12:
+        for a in job_answers or []:
+            if not isinstance(a, dict) or not (a.get("a") or "").strip():
+                continue
+            aq = _norm(a.get("q"))
+            if len(aq) >= 12 and (q_norm in aq or aq in q_norm):
+                return a
     if re.search(r"why\s+.*(work\s+(here|at|with|for)|interested\s+in|join|this\s+(company|role)|us\b)", label, re.I):
         for a in job_answers or []:
             if isinstance(a, dict) and (a.get("a") or "").strip() and re.search(r"why\s+.*(work|join|interested|company|us\b)", str(a.get("q") or ""), re.I):
-                src_tag = "ai_draft" if a.get("ai_drafted") else "job_answer"
-                return str(a["a"]).strip(), src_tag, bool(a.get("needs_review"))
+                return a
+    return None
+
+
+def _fact_or_library_match_ex(label, facts, job_answers, answers_lib, custom_answers, learned_map=None, ident=None):
+    """Look up a non-identity question across job.answers -> learned mappings -> confirmed facts -> topic rules -> library -> custom_answers.
+    Returns (value, source, needs_review, match_kind).
+    """
+    q_norm = _norm(label)
+    if not q_norm:
+        return None, None, False, None
+
+    # 1. Job-specific answers already reviewed or AI-drafted on this role
+    hit_ja = _match_job_answer_entry(label, job_answers)
+    if hit_ja:
+        src_tag = "ai_draft" if hit_ja.get("ai_drafted") else "job_answer"
+        mk = "ai_draft" if hit_ja.get("ai_drafted") else (
+            "exact" if _norm(hit_ja.get("q")) == q_norm else "substring"
+        )
+        return str(hit_ja["a"]).strip(), src_tag, bool(hit_ja.get("needs_review")), mk
+
+    # 1B. Learned verified label mappings from past clean fills (never consent/EEO)
+    if learned_map:
+        lval, lsrc = resolve_learned_mapping(label, learned_map, ident, facts)
+        if lval:
+            return lval, lsrc, False, "learned"
 
     # 2. Exact confirmed-fact match first (before fuzzy overlap so specific questions win)
     for f in facts or []:
         fq = _norm(f.get("q"))
         fa = str(f.get("a") or "").strip()
         if fq and fa and fq == q_norm:
-            return fa, "fact:" + str(f.get("q")), False
+            return fa, "fact:" + str(f.get("q")), False, "exact"
 
-    # 3. Topic shortcuts against confirmed facts + clean answer library (run BEFORE broad substring matching
-    #    so e.g. "full-time education" isn't hijacked by a generic "Education" fact!).
+    # 3. Topic shortcuts against confirmed facts + clean answer library (run BEFORE broad substring matching).
+    # CRITICAL ORDER: handle "without sponsorship" -> work-auth, then check sponsorship BEFORE work-auth
+    # so "Do you require work authorization sponsorship?" maps to sponsorship ("No"), NEVER authorized ("Yes")!
     topic_patterns = [
         (r"currently\s+in\s+full-?time\s+education|currently\s+enrolled|\bstudent\b", "full-time education"),
+        (r"without\s+(?:the\s+need\s+for\s+)?(?:visa\s+|work\s+|immigration\s+)?sponsorship", "authorized to work"),
+        (r"(visa|immigration|work)\s+(?:authorization\s+)?sponsor|need\s+.*sponsorship|require\s+.*sponsorship|\bsponsorship\b", "sponsorship"),
         (r"authori[sz]ed\s+to\s+work|eligib\w*\s+to\s+work|legally\s+eligib|work\s+authorization|right\s+to\s+work", "authorized to work"),
-        (r"(visa|immigration|work)\s+sponsor|need\s+.*sponsorship|require\s+.*sponsorship|\bsponsorship\b", "sponsorship"),
         (r"over\s+(the\s+age\s+of\s+)?18|at\s+least\s+18", "over the age of 18"),
         (r"notice\s+period", "notice period"),
         (r"when\s+can\s+you\s+start|start\s+date|earliest\s+start|available\s+to\s+start", "when can you start"),
@@ -323,7 +435,7 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
         (r"\btravel\b", "willing to travel"),
         (r"salary|compensation|pay\s+expect|desired\s+pay|desired\s+salary", "salary expectations"),
         (r"accommodat", "accommodations"),
-        (r"years?\s+of\s+.*experience", "years of relevant experience"),
+        (r"\byears?\s+of\s+(?:total\s+|overall\s+|relevant\s+|professional\s+|work\s+|industry\s+)?experience\b", "years of relevant experience"),
         (r"\beducation\b|\bdegree\b|\buniversity\b|\bschool\b", "education"),
         (r"how\s+did\s+you\s+hear|where\s+did\s+you\s+(hear|find)", "how did you hear"),
     ]
@@ -338,15 +450,15 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
         if re.search(rx, label, re.I):
             for f in facts or []:
                 if target in _norm(f.get("q")) and str(f.get("a") or "").strip():
-                    return str(f["a"]).strip(), "fact:" + str(f.get("q")), False
+                    return str(f["a"]).strip(), "fact:" + str(f.get("q")), False, "topic"
             for a in clean_lib:
                 if target in _norm(a.get("question")):
-                    return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False
+                    return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False, "topic"
             if target == "how did you hear":
-                return "LinkedIn", "default:source", False
+                return "LinkedIn", "default:source", False, "default"
             # Specific topic matched (like "full-time education") with no fact — do NOT let a broader fact hijack it.
             if target == "full-time education":
-                return None, None, False
+                return None, None, False, None
 
     # 4. Calibrated Jaccard similarity over confirmed facts
     best_fact, best_score = None, 0.0
@@ -356,8 +468,8 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
         fa = str(f.get("a") or "").strip()
         if not fq or not fa:
             continue
-        if len(fq) >= 12 and (fq in q_norm or q_norm in fq):
-            return fa, "fact:" + str(f.get("q")), False
+        if len(fq) >= 12 and len(q_norm) >= 12 and (fq in q_norm or q_norm in fq):
+            return fa, "fact:" + str(f.get("q")), False, "substring"
         fw = {w for w in fq.split() if len(w) > 2}
         if fw and q_words:
             inter = len(q_words & fw)
@@ -368,44 +480,60 @@ def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answer
                 best_score = jaccard
                 best_fact = (fa, "fact:" + str(f.get("q")))
     if best_fact:
-        return best_fact[0], best_fact[1], False
+        return best_fact[0], best_fact[1], False, "fuzzy"
 
-    # 5. Direct match against clean answer library
+    # 5. Direct match against clean answer library (exact pass first, then >=12-char substring)
     for a in clean_lib:
-        aq = _norm(a.get("question"))
-        if aq == q_norm or (len(aq) > 12 and (aq in q_norm or q_norm in aq)):
-            return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False
+        if _norm(a.get("question")) == q_norm:
+            return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False, "exact"
+    if len(q_norm) >= 12:
+        for a in clean_lib:
+            aq = _norm(a.get("question"))
+            if len(aq) >= 12 and (aq in q_norm or q_norm in aq):
+                return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False, "substring"
 
-    # 6. Job custom answers (open-ended questions)
+    # 6. Job custom answers (open-ended questions; exact pass first, then >=12-char substring)
     ca_list = custom_answers if isinstance(custom_answers, list) else (
         (custom_answers.get("items") or custom_answers.get("answers") or []) if isinstance(custom_answers, dict) else []
     )
     ca_by_id = {str(x.get("id") or ""): x for x in ca_list if isinstance(x, dict)}
     for item in ca_list:
-        if not isinstance(item, dict) or not (item.get("a") or "").strip():
-            continue
-        iq = _norm(item.get("q"))
-        if iq == q_norm or (len(q_norm) > 14 and iq and (iq in q_norm or q_norm in iq)):
-            return str(item["a"]).strip(), "custom_answer:" + str(item.get("id") or "matched"), bool(item.get("needs_review"))
+        if isinstance(item, dict) and (item.get("a") or "").strip() and _norm(item.get("q")) == q_norm:
+            return str(item["a"]).strip(), "custom_answer:" + str(item.get("id") or "matched"), bool(item.get("needs_review")), "exact"
+    if len(q_norm) >= 14:
+        for item in ca_list:
+            if not isinstance(item, dict) or not (item.get("a") or "").strip():
+                continue
+            iq = _norm(item.get("q"))
+            if len(iq) >= 12 and (iq in q_norm or q_norm in iq):
+                return str(item["a"]).strip(), "custom_answer:" + str(item.get("id") or "matched"), bool(item.get("needs_review")), "substring"
 
     if re.search(r"why\s+.*(work\s+(here|at|with|for)|interested\s+in|join|this\s+(company|role)|role\b)", label, re.I):
         pick = ca_by_id.get("why_role") if re.search(r"\brole\b", label, re.I) and ca_by_id.get("why_role") else (
             ca_by_id.get("why_here") or ca_by_id.get("why_company") or ca_by_id.get("why_role")
         )
         if pick and (pick.get("a") or "").strip():
-            return str(pick["a"]).strip(), "custom_answer:" + str(pick.get("id")), bool(pick.get("needs_review"))
+            return str(pick["a"]).strip(), "custom_answer:" + str(pick.get("id")), bool(pick.get("needs_review")), "topic"
     if re.search(r"proud|project|built|shipped", label, re.I) and ca_by_id.get("proud_project"):
         pick = ca_by_id["proud_project"]
-        return str(pick["a"]).strip(), "custom_answer:proud_project", bool(pick.get("needs_review"))
+        return str(pick["a"]).strip(), "custom_answer:proud_project", bool(pick.get("needs_review")), "topic"
     if re.search(r"cover\s+letter|anything\s+else|additional\s+info", label, re.I):
         comp_fn = CA.extra_composer(label)
         if comp_fn:
-            return None, None, False
+            return None, None, False, None
     if re.search(r"experience|background|why\s+are\s+you\s+a\s+good\s+fit|tell\s+us\s+about", label, re.I) and ca_by_id.get("experience"):
         pick = ca_by_id["experience"]
-        return str(pick["a"]).strip(), "custom_answer:experience", bool(pick.get("needs_review"))
+        return str(pick["a"]).strip(), "custom_answer:experience", bool(pick.get("needs_review")), "topic"
 
-    return None, None, False
+    return None, None, False, None
+
+
+def _fact_or_library_match(label, facts, job_answers, answers_lib, custom_answers, learned_map=None, ident=None):
+    val, src, rev, _mk = _fact_or_library_match_ex(
+        label, facts, job_answers, answers_lib, custom_answers,
+        learned_map=learned_map, ident=ident,
+    )
+    return val, src, rev
 
 
 def _client_path(cfg, filename, tailored=True):
@@ -417,11 +545,12 @@ def _client_path(cfg, filename, tailored=True):
     return "%s/%s" % (root.rstrip("/"), os.path.basename(filename))
 
 
-def build_packet(job, profile=None, rules=None, facts=None, identity_setting=None, answers_lib=None, resume_bundle=None, cfg=None):
+def build_packet(job, profile=None, rules=None, facts=None, identity_setting=None, answers_lib=None, resume_bundle=None, cfg=None, learned_map=None):
     """Assemble the complete, self-contained pre-flight Application Packet for one job."""
     ident = build_identity_map(job, profile, identity_setting, cfg=cfg)
     rules = list(rules or [])
     facts = list(facts or [])
+    learned_map = learned_map if isinstance(learned_map, dict) else {}
     clean_lib = [
         a for a in (answers_lib or [])
         if isinstance(a, dict)
@@ -474,6 +603,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     field_plan = []
     missing_facts = []
     missing_artifacts = []
+    pending_ai_reviews = []
     human_gates = [
         {"kind": "submit", "label": "Final Submit / Apply button", "reason": "Candidate reviews the filled form and clicks Submit."}
     ]
@@ -495,13 +625,14 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         name = str(q.get("name") or "").strip()
         ftype = str(q.get("type") or "text").strip().lower()
         required = bool(q.get("required"))
-        options = q.get("options") if isinstance(q.get("options"), list) else []
+        options = _norm_options(q.get("options") if isinstance(q.get("options"), list) else [])
 
         # Ignore hidden helper inputs (such as Greenhouse geolocation latitude/longitude coords).
         if ftype in ("input_hidden", "hidden") or name.lower() in ("latitude", "longitude"):
             continue
 
-        if VOLUNTARY_EEO_RE.search(label) or VOLUNTARY_EEO_RE.search(name):
+        opt_blob = " ".join(str(o.get("label") or "") for o in options)
+        if VOLUNTARY_EEO_RE.search(label) or VOLUNTARY_EEO_RE.search(name) or VOLUNTARY_EEO_RE.search(opt_blob):
             field_plan.append({
                 "label": label, "name": name, "type": ftype, "required": required,
                 "action": "skip_voluntary", "value": "", "source": "policy:voluntary_demographic",
@@ -509,7 +640,6 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             human_gates.append({"kind": "voluntary_eeo", "label": label, "reason": "Voluntary demographic question left blank."})
             continue
 
-        opt_blob = " ".join(str(o.get("label") or "") for o in options)
         if CONSENT_RE.search(label) or CONSENT_RE.search(name) or CONSENT_RE.search(opt_blob):
             field_plan.append({
                 "label": label, "name": name, "type": ftype, "required": required,
@@ -538,6 +668,16 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
                 if required and cover_info["pdf_path"]:
                     resolved_req += 1
                 continue
+            if OTHER_UPLOAD_RE.search(label) and not RESUME_UPLOAD_RE.search(label):
+                field_plan.append({
+                    "label": label, "name": name, "type": ftype, "required": required,
+                    "action": "ask_human" if required else "skip_optional",
+                    "value": "",
+                    "source": "other_document_upload",
+                })
+                if required:
+                    missing_facts.append({"label": label, "type": ftype, "reason": "Additional document upload required"})
+                continue
             field_plan.append({
                 "label": label, "name": name, "type": ftype, "required": required,
                 "action": "upload",
@@ -564,11 +704,42 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
                 resolved_req += 1
             continue
 
-        # Standard identity fields
+        # Standard identity fields -> job answers (with accept-then-fill gate on flagged AI drafts!) -> learned -> facts -> library
         val, src = _identity_match(label, name, ident)
+        match_kind = "identity" if val is not None else None
         needs_rev = False
+        unapproved_ai = None
         if val is None:
-            val, src, needs_rev = _fact_or_library_match(label, facts, job.get("answers"), clean_lib, job.get("custom_answers"))
+            ja_hit = _match_job_answer_entry(label, job.get("answers"))
+            if ja_hit and ja_hit.get("ai_drafted") and ja_hit.get("needs_review") and not ja_hit.get("approved"):
+                unapproved_ai = ja_hit
+            else:
+                val, src, needs_rev, match_kind = _fact_or_library_match_ex(
+                    label, facts, job.get("answers"), clean_lib, job.get("custom_answers"),
+                    learned_map=learned_map, ident=ident,
+                )
+
+        if unapproved_ai is not None:
+            g_issues = list(unapproved_ai.get("grounding_issues") or [])
+            if unapproved_ai.get("review_note") and not g_issues:
+                g_issues = [str(unapproved_ai["review_note"])]
+            field_plan.append({
+                "label": label, "name": name, "type": ftype, "required": required,
+                "action": "review_ai_draft",
+                "value": "",
+                "draft_value": str(unapproved_ai.get("a") or "").strip(),
+                "source": "ai_draft",
+                "match_kind": "ai_draft",
+                "needs_review": True,
+                "grounding_issues": g_issues,
+                "note": "Flagged AI draft requires cockpit approval before autofill.",
+            })
+            pending_ai_reviews.append({
+                "label": label,
+                "q": unapproved_ai.get("q") or label,
+                "issues": g_issues,
+            })
+            continue
 
         # Open-ended essay fallback via custom_answers.extra_composer
         if val is None and ftype == "textarea":
@@ -576,6 +747,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             if fn:
                 val = fn(job)
                 src = "custom_composer:" + fn.__name__
+                match_kind = "composer"
                 needs_rev = True
 
         if val is None:
@@ -616,6 +788,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             "action": "select" if selected_opt else "fill",
             "value": final_val,
             "source": src,
+            "match_kind": match_kind or "exact",
             "needs_review": needs_rev,
         }
         if selected_opt:
@@ -624,18 +797,33 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         if required:
             resolved_req += 1
 
-    # Hand-fill status from job's latest form_probe & fill_report
+    # Hand-fill status from job's latest form_probe & fill_report (passing fill or explicit clear overrides older probe/report!)
     probe = job.get("form_probe") if isinstance(job.get("form_probe"), dict) else None
     last_fill = job.get("last_fill_report") if isinstance(job.get("last_fill_report"), dict) else None
+    cleared_at = str(job.get("hand_fill_cleared_at") or "")
+    probe_at = str((probe or {}).get("probed_at") or "")
+    fill_at = str((last_fill or {}).get("at") or "")
+    probe_hf_active = bool(
+        probe
+        and probe.get("fill_mode") == "hand_fill"
+        and not (cleared_at and cleared_at >= probe_at)
+        and not (last_fill and last_fill.get("ok") and fill_at >= probe_at)
+    )
+    fill_hf_active = bool(
+        last_fill
+        and not last_fill.get("ok")
+        and not (cleared_at and cleared_at >= fill_at)
+    )
+
     hand_fill_reasons = []
     if job.get("hand_fill_needed"):
         if job.get("hand_fill_reason"):
             hand_fill_reasons.append(str(job["hand_fill_reason"]))
-    if probe and probe.get("hand_fill_reasons"):
+    if probe_hf_active and probe.get("hand_fill_reasons"):
         for r in probe["hand_fill_reasons"]:
             if r not in hand_fill_reasons:
                 hand_fill_reasons.append(r)
-    if last_fill and not last_fill.get("ok"):
+    if fill_hf_active:
         for f in (last_fill.get("failed") or [])[:5]:
             msg = "Failed field: %s (%s)" % (f.get("label") or "unknown", f.get("error") or "could not verify")
             if msg not in hand_fill_reasons:
@@ -645,11 +833,19 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             if msg not in hand_fill_reasons:
                 hand_fill_reasons.append(msg)
 
-    hand_fill_needed = bool(
-        job.get("hand_fill_needed")
-        or (probe and probe.get("fill_mode") == "hand_fill")
-        or (last_fill and not last_fill.get("ok"))
-    )
+    hand_fill_needed = bool(job.get("hand_fill_needed") or probe_hf_active or fill_hf_active)
+
+    # Also surface any unapproved flagged AI drafts stored on the job BEFORE computing fill_mode!
+    seen_pending = {_norm(p.get("q") or p.get("label")) for p in pending_ai_reviews}
+    for a in job.get("answers") or []:
+        if isinstance(a, dict) and a.get("ai_drafted") and a.get("needs_review") and not a.get("approved"):
+            qn = _norm(a.get("q"))
+            if qn and qn not in seen_pending:
+                seen_pending.add(qn)
+                g_issues = list(a.get("grounding_issues") or [])
+                if a.get("review_note") and not g_issues:
+                    g_issues = [str(a["review_note"])]
+                pending_ai_reviews.append({"label": a.get("q"), "q": a.get("q"), "issues": g_issues})
 
     # Readiness score (0-100)
     has_jd = bool((job.get("jd") or "").strip())
@@ -672,11 +868,45 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     else:
         score += 10
 
-    fill_mode = "hand_fill" if hand_fill_needed else (
-        "needs_answers" if (missing_facts or rule_warnings) else (
+    is_closed = bool(
+        job.get("status") == "Closed"
+        or (probe and probe.get("live") is False)
+        or any(isinstance(b, dict) and b.get("kind") == "closed" for b in ((last_fill or {}).get("blockers") or []))
+    )
+    has_captcha = bool(
+        (probe and probe.get("has_bot_gate"))
+        or any(isinstance(b, dict) and b.get("kind") == "captcha" for b in ((last_fill or {}).get("blockers") or []))
+    )
+
+    fill_mode = "hand_fill" if (hand_fill_needed or is_closed or has_captcha) else (
+        "needs_answers" if (missing_facts or pending_ai_reviews or rule_warnings) else (
             "auto_ready" if (resume_info["tailored"] and (job.get("apply_url") or job.get("posting_url"))) else "needs_prep"
         )
     )
+
+    # Blocker triage tags (non-exclusive so Ready roles with a privacy checkbox also appear in Consent)
+    blocker_tags = []
+    if is_closed:
+        blocker_tags.append("closed")
+    if has_captcha:
+        blocker_tags.append("captcha")
+    if (probe and probe.get("needs_login")) or any(
+        isinstance(b, dict) and b.get("kind") == "login" for b in ((last_fill or {}).get("blockers") or [])
+    ):
+        blocker_tags.append("login_1password")
+    if missing_facts or pending_ai_reviews or rule_warnings:
+        blocker_tags.append("missing_fact")
+    has_consent_gate = any(g.get("kind") == "consent" for g in human_gates) or any(
+        isinstance(g, dict) and g.get("kind") == "consent" for g in ((last_fill or {}).get("human_gates") or [])
+    )
+    if has_consent_gate:
+        blocker_tags.append("consent_waiting")
+    if hand_fill_needed:
+        blocker_tags.append("hand_fill")
+    if job.get("status") in (None, "", "To apply") and fill_mode == "auto_ready" and not any(
+        t in blocker_tags for t in ("closed", "captcha", "hand_fill", "missing_fact", "login_1password")
+    ):
+        blocker_tags.append("ready")
 
     return {
         "ref": job.get("ref"),
@@ -693,18 +923,21 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         "cover_letter": cover_info,
         "facts": facts,
         "rules": rules,
+        "learned_map": learned_map,
         "answers_lib": clean_lib,
         "job_answers": job.get("answers") or [],
         "custom_answers": ca_items if isinstance(ca_items, list) else ((ca_items or {}).get("items") or []),
         "field_plan": field_plan,
         "missing_facts": missing_facts,
         "missing_artifacts": missing_artifacts,
+        "pending_ai_reviews": pending_ai_reviews,
         "human_gates": human_gates,
         "rule_warnings": rule_warnings,
         "form_probe": probe,
         "last_fill_report": last_fill,
         "hand_fill_needed": hand_fill_needed,
         "hand_fill_reasons": hand_fill_reasons,
+        "blocker_tags": blocker_tags,
         "fill_mode": fill_mode,
         "readiness": {
             "score": min(100, score),
@@ -716,8 +949,9 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             "resolved_required": resolved_req,
             "total_required": total_req,
             "missing_count": len(missing_facts),
+            "pending_ai_reviews": len(pending_ai_reviews),
             "rule_warnings": len(rule_warnings),
-            "ready_for_autofill": bool((job.get("apply_url") or job.get("posting_url")) and not missing_facts and not rule_warnings and not hand_fill_needed),
+            "ready_for_autofill": bool((job.get("apply_url") or job.get("posting_url")) and not missing_facts and not pending_ai_reviews and not rule_warnings and not hand_fill_needed),
         },
         "safety_policy": {
             "never_submit": True,

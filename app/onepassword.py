@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from urllib.parse import urlparse
@@ -26,20 +27,53 @@ from urllib.parse import urlparse
 
 SECRET_FIELD_TYPES = frozenset(("CONCEALED", "OTP", "SSHKEY", "CREDIT_CARD_NUMBER", "CREDIT_CARD_TYPE"))
 SECRET_LABEL_RE = re.compile(
-    r"password|passphrase|secret|token|\bpin\b|\bssn\b|social\s+security|api[_\s-]?key|\btotp\b|\b2fa\b|recovery",
+    r"password|passwd|\bpwd\b|passphrase|passcode|secret|token|\bpin\b|\bssn\b|social\s+security|"
+    r"api[_\s-]?key|private\s+key|access\s+key|ssh\s+key|\btotp\b|\botp\b|\b2fa\b|\bmfa\b|"
+    r"recovery|backup\s+code|security\s+(question|answer)|\bcvv\b|\bcvc\b|card\s+number|"
+    r"bank\s+account|routing\s+number|passport\s+number|driver'?s?\s+licen[cs]e|tax\s+id|\bein\b|\btin\b|\bbearer\b",
     re.I,
 )
+SECRET_VALUE_RE = re.compile(
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----|^(?:ops_|ghp_|gho_|github_pat_|sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})"
+)
+SHARED_ATS_HOST_TOKENS = frozenset((
+    "www", "jobs", "careers", "apply", "boards", "job-boards", "com", "io", "net", "org", "co",
+    "greenhouse", "ashbyhq", "lever", "workable", "icims", "linkedin", "smartrecruiters",
+    "bamboohr", "myworkdayjobs", "myworkdaysite", "rippling", "taleo", "ultipro", "jobvite",
+    "breezy", "dover", "recruitee", "pinpointhq", "applytojob", "paylocity", "dayforcehcm",
+))
+
+
+def is_secret_label(text):
+    """Return True if a label/key/question looks like a password, token, PIN, SSN, or credential."""
+    s = str(text or "").strip()
+    return bool(s and SECRET_LABEL_RE.search(s))
+
+
+def is_secret_value(text):
+    """Return True if a value looks like a private key or API/service token."""
+    s = str(text or "").strip()
+    return bool(s and SECRET_VALUE_RE.search(s))
 
 
 def is_secret_field(field):
-    """Return True if an identity field dict has a concealed/secret type or secret-looking label."""
+    """Return True if an identity field dict has a concealed/secret type, purpose, label, section, or secret value."""
     if not isinstance(field, dict):
         return False
     ftype = str(field.get("type") or "").strip().upper()
-    if ftype in SECRET_FIELD_TYPES or str(field.get("purpose") or "").strip().upper() == "NOTES":
+    purpose = str(field.get("purpose") or "").strip().upper()
+    if ftype in SECRET_FIELD_TYPES or purpose in ("NOTES", "PASSWORD"):
         return True
-    label = str(field.get("label") or "").strip()
-    return bool(label and SECRET_LABEL_RE.search(label))
+    for part in (field.get("label"), field.get("id")):
+        if is_secret_label(part):
+            return True
+    sec = field.get("section")
+    sec_label = sec.get("label") if isinstance(sec, dict) else sec
+    if is_secret_label(sec_label):
+        return True
+    if is_secret_value(field.get("value")):
+        return True
+    return False
 
 # Map 1Password Identity built-in field ids & labels to JCC settings.identity labels.
 OP_FIELD_LABEL_MAP = {
@@ -192,17 +226,12 @@ def read_identity_fields(vault_name, item_ref=None):
     fields = []
     seen = set()
     for f in obj.get("fields") or []:
-        if not isinstance(f, dict):
-            continue
-        ftype = str(f.get("type") or "").upper()
-        if ftype in SECRET_FIELD_TYPES or f.get("purpose") == "NOTES":
+        if not isinstance(f, dict) or is_secret_field(f):
             continue
         fid = str(f.get("id") or "").strip().lower()
         raw_label = str(f.get("label") or fid).strip()
         val = str(f.get("value") or "").strip()
         if not raw_label or not val:
-            continue
-        if SECRET_LABEL_RE.search(raw_label):
             continue
         label = OP_FIELD_LABEL_MAP.get(fid, raw_label)
         section = ""
@@ -226,51 +255,89 @@ def read_identity_fields(vault_name, item_ref=None):
     }, None
 
 
-def find_portal_logins(url, company="", vault_name=None):
+def find_portal_logins(url, company="", vault_name=None, allow_desktop=False):
     """Find matching Login item TITLES (never passwords!) in 1Password for a job portal URL/company."""
+    host = (urlparse(str(url or "")).hostname or "").lower()
     if not find_op_binary():
-        return {"available": False, "matches": [], "reason": "op not installed"}
-    if auth_mode() == "desktop_or_unconfigured":
-        return {"available": False, "matches": [], "reason": "desktop_client_only"}
+        return {"available": False, "portal_domain": host, "matches": [], "reason": "op not installed"}
+    if not allow_desktop and auth_mode() == "desktop_or_unconfigured":
+        return {"available": False, "portal_domain": host, "matches": [], "reason": "desktop_client_only"}
     args = ["item", "list", "--categories", "Login", "--format", "json"]
     if vault_name:
         args += ["--vault", vault_name]
     raw, err = _run_op(args, timeout=12)
     if err:
-        return {"available": False, "matches": [], "reason": err}
+        return {"available": False, "portal_domain": host, "matches": [], "reason": err}
     try:
         rows = json.loads(raw or "[]")
     except Exception:
-        return {"available": False, "matches": [], "reason": "parse_error"}
+        return {"available": False, "portal_domain": host, "matches": [], "reason": "parse_error"}
 
-    host = (urlparse(str(url or "")).hostname or "").lower()
-    host_parts = [p for p in host.split(".") if p and p not in ("www", "jobs", "careers", "apply", "com", "io", "net", "org", "co", "myworkdayjobs")]
+    host_parts = [p for p in host.split(".") if p and p not in SHARED_ATS_HOST_TOKENS and len(p) >= 4]
     co_low = re.sub(r"[^a-z0-9]+", " ", str(company or "").split(" (")[0].lower()).strip()
+
+    def _url_matches_host(raw_href, target_host):
+        if not raw_href or not target_host:
+            return False
+        # Never match by bare shared ATS hostname (every company on boards.greenhouse.io shares the host!)
+        if any(tok in target_host.split(".") for tok in ("greenhouse", "ashbyhq", "lever", "workable", "icims", "linkedin", "myworkdayjobs")):
+            return False
+        s = raw_href if "://" in raw_href else ("https://" + raw_href)
+        uh = (urlparse(s).hostname or "").lower()
+        if not uh:
+            return False
+        if uh == target_host:
+            return True
+        return uh.endswith("." + target_host) or target_host.endswith("." + uh)
 
     matches = []
     for r in rows:
         if not isinstance(r, dict):
             continue
-        title = str(r.get("title") or "")
+        title = str(r.get("title") or "").replace("\r", " ").replace("\n", " ").strip()
         t_low = title.lower()
-        urls = [str(u.get("href") or "").lower() for u in (r.get("urls") or []) if isinstance(u, dict)]
+        raw_urls = [str(u.get("href") or "").strip() for u in (r.get("urls") or []) if isinstance(u, dict) and u.get("href")]
         hit = False
-        if host and any(host in u for u in urls):
+        if host and any(_url_matches_host(u, host) for u in raw_urls):
             hit = True
-        elif co_low and len(co_low) >= 3 and (co_low in t_low or any(co_low.replace(" ", "") in u for u in urls)):
+        elif co_low and len(co_low) >= 3 and (
+            re.search(r"\b" + re.escape(co_low) + r"\b", t_low)
+            or any(co_low.replace(" ", "") in (urlparse(u if "://" in u else "https://" + u).hostname or "").lower() for u in raw_urls)
+        ):
             hit = True
-        elif host_parts and any(hp in t_low for hp in host_parts if len(hp) >= 4):
+        elif host_parts and any(re.search(r"\b" + re.escape(hp) + r"\b", t_low) for hp in host_parts):
             hit = True
         if hit:
+            mv = str((r.get("vault") or {}).get("name") or (vault_name or "")).replace("\r", " ").replace("\n", " ").strip()
+            item_arg = str(r.get("id") or title).replace("\r", " ").replace("\n", " ").strip()
+            # Safe non-secret hint strictly shell-quoted with shlex.quote + `--` (NEVER password or --reveal!)
+            parts = ["op", "item", "get"]
+            if mv:
+                parts += ["--vault", mv]
+            parts += ["--fields", "label=username", "--", item_arg]
+            op_hint = " ".join(shlex.quote(x) for x in parts)
             matches.append({
                 "id": r.get("id"),
                 "title": title,
-                "vault": (r.get("vault") or {}).get("name") or "",
-                "urls": [u.get("href") for u in (r.get("urls") or []) if isinstance(u, dict) and u.get("href")][:3],
+                "vault": mv,
+                "urls": raw_urls[:3],
+                "op_hint": op_hint,
             })
-    return {"available": True, "matches": matches[:5]}
+    return {"available": True, "portal_domain": host, "matches": matches[:5]}
 
 
-def client_sync_command(server_url, vault_name="Job Hunter"):
+def client_sync_command(server_url, vault_name="Identity"):
     """Copy-paste command any Tailscale desktop client with `op` can run to sync 1Password -> JCC."""
-    return "python3 builder/onepassword_sync.py --url %s --vault %r" % (server_url.rstrip("/"), vault_name)
+    clean_url = str(server_url or "").replace("\r", "").replace("\n", "").rstrip("/")
+    clean_vault = str(vault_name or "Identity").replace("\r", "").replace("\n", "")
+    return "python3 builder/onepassword_sync.py --url %s --vault %s" % (shlex.quote(clean_url), shlex.quote(clean_vault))
+
+
+def check_login_command(server_url, ref, vault_name="Identity"):
+    """Copy-paste CLI hint to list matching 1Password Login titles (never passwords!) on a desktop client."""
+    clean_url = str(server_url or "").replace("\r", "").replace("\n", "").rstrip("/")
+    clean_vault = str(vault_name or "Identity").replace("\r", "").replace("\n", "")
+    clean_ref = str(ref or "").replace("\r", "").replace("\n", "")
+    return "python3 builder/onepassword_sync.py --url %s --vault %s check-login %s" % (
+        shlex.quote(clean_url), shlex.quote(clean_vault), shlex.quote(clean_ref)
+    )

@@ -1,7 +1,7 @@
 // Job rules ported from the original app.js: queues, search, duplicates, calendar links.
 import type { Flag, Job, Policy } from "@/lib/types"
 
-const truthy = (v: Flag) => v === true || v === 1 || v === "true" || v === "1"
+export const truthy = (v: Flag) => v === true || v === 1 || v === "true" || v === "1"
 export const isStretch = (j: Job | undefined) => !!j && truthy(j.stretch)
 export const isHot = (j: Job | undefined) => !!j && truthy(j.hot)
 export const isStarred = (j: Job | undefined) => !!j && j.starred === true
@@ -103,6 +103,7 @@ export function findDuplicates(job: Job, jobs: Job[]) {
 export function gcalLink(j: Job & { interview_notes?: string | null }) {
   if (!j.interview_at) return ""
   const s = new Date(j.interview_at)
+  if (Number.isNaN(s.getTime())) return ""
   const e = new Date(s.getTime() + (j.interview_minutes || 30) * 60000)
   const f = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "")
   const p = new URLSearchParams({

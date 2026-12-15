@@ -58,21 +58,29 @@
 
   btnOpen.addEventListener("click", () => {
     const u = serverInput.value.trim().replace(/\/+$/, "") || base;
+    if (!/^https?:\/\//i.test(u)) return;
     chrome.tabs.create({ url: u + "/queue" });
   });
 
   btnFill.addEventListener("click", async () => {
     const ref = refInput.value.trim();
     const u = serverInput.value.trim().replace(/\/+$/, "") || base;
-    if (!ref) {
+    if (!ref || !/^[A-Za-z0-9-]{1,64}$/.test(ref)) {
       tabStatus.className = "status err";
-      tabStatus.textContent = "Enter a job ref (e.g. J-506) first.";
+      tabStatus.textContent = "Enter a valid job ref (e.g. J-506) first.";
       return;
     }
     if (!tab || !tab.id) return;
     btnFill.disabled = true;
     tabStatus.className = "status";
     tabStatus.textContent = `Running Prepare + Autofill for ${ref}…`;
+    const auth = await sendBg({ type: "AUTHORIZE_TAB_JOB", tabId: tab.id, ref, tabUrl: tab.url || "" });
+    if (!auth || !auth.ok) {
+      btnFill.disabled = false;
+      tabStatus.className = "status err";
+      tabStatus.textContent = `Authorization error: ${(auth && auth.error) || "failed"}`;
+      return;
+    }
     chrome.tabs.sendMessage(tab.id, { type: "RUN_AUTOFILL_NOW", ref, serverUrl: u, tabUrl: tab.url || "", prepareIfMissing: true }, (resp) => {
       btnFill.disabled = false;
       if (chrome.runtime.lastError) {
