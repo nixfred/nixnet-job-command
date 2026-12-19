@@ -1927,13 +1927,14 @@
     if (resolved.autoStart) {
       await sleep(900);
       await runAutofill(resolved.ref, resolved.serverUrl, { prepareIfMissing: true });
-    } else if (window === window.top) {
-      // Matched an already-tracked role by URL -> show non-intrusive ready HUD with 1-click Autofill button!
+    } else if (window === window.top && resolved.source === "tab_handoff") {
+      // Only show the ready HUD on tabs explicitly launched via JCC Apply (e.g. after 1Password sign-in reload).
+      // Never pop up unsolicited HUD overlays on passive browsing.
       renderHud({
         ref: resolved.ref,
         status: "ok",
         badge: "MATCHED",
-        message: `Tracked job ${resolved.ref} matched (${detectATS()}). Click 'Autofill This Page' to attach tailored CV + Cover Letter and fill form.`,
+        message: `Tracked job ${resolved.ref} ready (${detectATS()}). Click 'Autofill This Page' to attach tailored CV + Cover Letter and fill form.`,
         jccJobUrl: `${resolved.serverUrl.replace(/\/+$/, "")}/job?ref=${encodeURIComponent(resolved.ref)}`,
       });
     }

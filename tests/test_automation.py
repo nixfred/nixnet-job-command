@@ -1158,6 +1158,14 @@ class AutomationApiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(pkt_clr["hand_fill_needed"])
 
+        # 9. Extension must NEVER run passive /api/lookup on page loads or pop up unsolicited MATCHED HUDs
+        bg_src = (REPO / "extension" / "background.js").read_text(encoding="utf-8")
+        ct_src = (REPO / "extension" / "content.js").read_text(encoding="utf-8")
+        self.assertIn("allowUrlLookup: Boolean(fromPopup)", bg_src)
+        self.assertIn("NEVER_JOB_HOST_RE", bg_src)
+        self.assertIn("MULTI_SERVICE_BASE_DOMAINS", bg_src)
+        self.assertIn('resolved.source === "tab_handoff"', ct_src)
+
 
 if __name__ == "__main__":
     unittest.main()

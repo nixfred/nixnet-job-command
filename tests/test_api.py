@@ -542,6 +542,11 @@ We build platforms.
         self.assertEqual([x["ref"] for x in got["same_company"]], [j["ref"]])                                        # but the company is known
         self.assertEqual(got["same_company"][0]["status"], "To apply")
         self.assertEqual(look(company="Nobody Inc", role="X"), {"tracked": False, "match": None, "same_company": []})
+        # Webmail/hash-routed app hosts must never match by bare URL alone (e.g. Gmail #inbox vs #all/<id>)
+        self._send("POST", "/api/jobs", {"company": "Digest Co", "role": "SE", "source": "test",
+                                         "posting_url": "https://mail.google.com/mail/u/0/#all/abc123",
+                                         "apply_url": "https://mail.google.com/mail/u/0/#all/abc123"})
+        self.assertFalse(look(url="https://mail.google.com/mail/u/0/#inbox")["tracked"])
 
     # ---- job-alert intake ----
     ALERT = """Your job alert for Solutions Engineer in United States

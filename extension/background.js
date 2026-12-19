@@ -31,6 +31,22 @@ async function setExtPrefs(patch) {
 
 const VALID_REF_RE = /^[A-Za-z0-9-]{1,64}$/;
 const KNOWN_ATS_HOST_RE = /(?:^|\.)(greenhouse\.io|ashbyhq\.com|lever\.co|workable\.com|myworkdayjobs\.com|myworkdaysite\.com|icims\.com|smartrecruiters\.com|bamboohr\.com|dover\.com|recruitee\.com|jobvite\.com|breezy\.hr|pinpointhq\.com|applytojob\.com|jazzhr\.com|rippling\.com|taleo\.net|ultipro\.com|paylocity\.com|paycomonline\.net|dayforcehcm\.com|linkedin\.com|indeed\.com|wellfound\.com|welcometothejungle\.com|otta\.com|gem\.com|teamtailor\.com|successfactors\.com)$/i;
+const NEVER_JOB_HOST_RE = /(?:^|\.)(mail\.google\.com|gmail\.com|calendar\.google\.com|docs\.google\.com|drive\.google\.com|meet\.google\.com|chat\.google\.com|app\.hey\.com|outlook\.live\.com|outlook\.office\.com|outlook\.office365\.com|mail\.yahoo\.com|mail\.proton\.me|protonmail\.com|icloud\.com|web\.whatsapp\.com|discord\.com|slack\.com)$/i;
+const MULTI_SERVICE_BASE_DOMAINS = new Set([
+  "google.com",
+  "microsoft.com",
+  "amazon.com",
+  "apple.com",
+  "meta.com",
+  "github.com",
+  "yahoo.com",
+  "live.com",
+  "office.com",
+  "outlook.com",
+  "icloud.com",
+  "proton.me",
+  "hey.com",
+]);
 const SENSITIVE_QUERY_PARAM_RE = /^(token|code|state|sig|signature|key|api[_-]?key|auth|password|passwd|secret|session|sid|access[_-]?token|id[_-]?token|nonce|jwt)$/i;
 
 let launchInFlight = false;
@@ -58,11 +74,15 @@ function hostOf(raw) {
 
 function hostMatchesJob(tabUrl, applyUrl) {
   const th = hostOf(tabUrl);
-  if (!th) return false;
+  if (!th || NEVER_JOB_HOST_RE.test(th)) return false;
   if (KNOWN_ATS_HOST_RE.test(th)) return true;
   const ah = hostOf(applyUrl);
   if (!ah) return true;
-  return th === ah || registrableBase(th) === registrableBase(ah);
+  if (NEVER_JOB_HOST_RE.test(ah)) return false;
+  if (th === ah) return true;
+  const base = registrableBase(ah);
+  if (MULTI_SERVICE_BASE_DOMAINS.has(base)) return false;
+  return registrableBase(th) === base;
 }
 
 function stripSensitiveParams(rawUrl) {
@@ -93,9 +113,12 @@ async function getTrackedHosts(base) {
         if (!j || typeof j !== "object") continue;
         for (const u of [j.apply_url, j.posting_url]) {
           const h = hostOf(u);
-          if (h) {
+          if (h && !NEVER_JOB_HOST_RE.test(h)) {
             hosts.add(h);
-            hosts.add(registrableBase(h));
+            const baseDom = registrableBase(h);
+            if (!MULTI_SERVICE_BASE_DOMAINS.has(baseDom)) {
+              hosts.add(baseDom);
+            }
           }
         }
       }
@@ -251,7 +274,10 @@ async function fetchPdfBase64(base, path) {
   };
 }
 
-async function resolveTabJob(tabId, pageUrl, tabUrl, allowLookup = false) {
+async function resolveTabJob(tabId, pageUrl, tabUrl, opts = {}) {
+  const { isTopClaim = false, allowUrlLookup = false } = typeof opts === "boolean"
+    ? { isTopClaim: opts, allowUrlLookup: false }
+    : (opts || {});
   const base = await getServerUrl();
   const topUrl = tabUrl || pageUrl || "";
   const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs, STORAGE_KEYS.pendingApply]);
@@ -267,7 +293,7 @@ async function resolveTabJob(tabId, pageUrl, tabUrl, allowLookup = false) {
       return {
         ref: mapped.ref,
         serverUrl: base,
-        autoStart: allowLookup ? canAutoTop : canAutoSub,
+        autoStart: isTopClaim ? canAutoTop : canAutoSub,
         source: "tab_handoff",
         tabUrl: topUrl,
       };
@@ -286,30 +312,21 @@ async function resolveTabJob(tabId, pageUrl, tabUrl, allowLookup = false) {
   ) {
     return { ref: pend.ref, serverUrl: base, autoStart: true, source: "recent_handoff", tabUrl: topUrl, applyUrl: pend.applyUrl || "" };
   }
-  // Fallback: ask saved JCC /api/lookup ONLY for top-frame visits on known ATS hosts or tracked job domains
-  // (never leak arbitrary browsing history or sensitive query params to /api/lookup!)
-  if (allowLookup) {
+  // Fallback: ask saved JCC /api/lookup ONLY when the user explicitly opens the extension popup
+  // (never passively on page loads, never on webmail/personal apps, never leaking sensitive params).
+  if (allowUrlLookup) {
     try {
       const cleanUrl = stripSensitiveParams(topUrl);
       const topHost = hostOf(cleanUrl);
-      if (cleanUrl && topHost && originOf(cleanUrl) !== originOf(base)) {
+      if (cleanUrl && topHost && !NEVER_JOB_HOST_RE.test(topHost) && originOf(cleanUrl) !== originOf(base)) {
         const trackedHosts = KNOWN_ATS_HOST_RE.test(topHost) ? null : await getTrackedHosts(base);
+        const topBase = registrableBase(topHost);
         const hostEligible =
           KNOWN_ATS_HOST_RE.test(topHost) ||
-          (trackedHosts && (trackedHosts.has(topHost) || trackedHosts.has(registrableBase(topHost))));
+          (trackedHosts && (trackedHosts.has(topHost) || (!MULTI_SERVICE_BASE_DOMAINS.has(topBase) && trackedHosts.has(topBase))));
         if (hostEligible) {
           const lu = await apiJson(base, "/api/lookup?url=" + encodeURIComponent(cleanUrl));
           if (lu && lu.tracked && lu.match && lu.match.ref) {
-            if (tabId) {
-              tabJobs[String(tabId)] = {
-                ref: lu.match.ref,
-                serverUrl: base,
-                applyUrl: lu.match.apply_url || lu.match.posting_url || cleanUrl,
-                autoStart: false,
-                ts: Date.now(),
-              };
-              await chrome.storage.local.set({ [STORAGE_KEYS.tabJobs]: tabJobs });
-            }
             return { ref: lu.match.ref, serverUrl: base, autoStart: false, source: "url_lookup", tabUrl: topUrl };
           }
         }
@@ -490,8 +507,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const tabId = sender.tab ? sender.tab.id : (fromPopup ? msg.tabId : null);
         const tabUrl = (sender.tab && sender.tab.url) || (fromPopup ? msg.pageUrl : "") || "";
         const pageUrl = msg.pageUrl || tabUrl;
-        const allowLookup = Boolean(fromPopup || msg.claim);
-        const resolved = await resolveTabJob(tabId, pageUrl, tabUrl, allowLookup);
+        const resolved = await resolveTabJob(tabId, pageUrl, tabUrl, {
+          isTopClaim: Boolean(msg.claim),
+          allowUrlLookup: Boolean(fromPopup),
+        });
         // Consume top-frame autoStart immediately (so reloads NEVER re-fire), while leaving a brief
         // 20s window for immediate embedded ATS iframes loaded during that same initial page load.
         if (resolved && msg.claim && tabId && (resolved.source === "tab_handoff" || resolved.source === "recent_handoff")) {

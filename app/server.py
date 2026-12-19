@@ -1027,6 +1027,14 @@ def alerts_ingest(c, b, actor="job-alerts"):
     return out
 
 
+NON_POSTING_HOSTS = {
+    "mail.google.com", "gmail.com", "calendar.google.com", "docs.google.com",
+    "drive.google.com", "meet.google.com", "chat.google.com", "app.hey.com",
+    "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+    "mail.yahoo.com", "mail.proton.me", "protonmail.com", "icloud.com",
+}
+
+
 def lookup(c, q):
     """Is this role already tracked? An agent asks before it adds anything.
 
@@ -1040,9 +1048,12 @@ def lookup(c, q):
     probe = {"company": company, "role": role, "posting_url": url}
     hit = MD.match_existing(probe, jobs) if (company or role) else ""
     if not hit and url:
-        # No company or title to compare: the link alone decides.
-        nu = MD._norm_url(url)
-        hit = next((j["ref"] for j in jobs if nu in (MD._norm_url(j.get("posting_url")), MD._norm_url(j.get("apply_url")))), "")
+        # No company or title to compare: the link alone decides, except for webmail/personal app hosts
+        # where hash-routed pages (e.g. mail.google.com/mail/u/0/#inbox vs #all/<id>) collapse to the same path.
+        host = (urlparse(url).hostname or "").lower()
+        if host not in NON_POSTING_HOSTS:
+            nu = MD._norm_url(url)
+            hit = next((j["ref"] for j in jobs if nu in (MD._norm_url(j.get("posting_url")), MD._norm_url(j.get("apply_url")))), "")
     key = MD._norm_words(company)
     same = [brief(j) for j in jobs if key and MD._norm_words(j.get("company")) == key]
     return {"tracked": bool(hit), "match": brief(next(j for j in jobs if j["ref"] == hit)) if hit else None, "same_company": same}
