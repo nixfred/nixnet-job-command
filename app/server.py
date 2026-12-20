@@ -18,6 +18,7 @@ import user_md as UMD
 import resume as RES
 import ats_fetch as ATS
 import autofill as AF
+import autopilot as AP
 import ai_answers as AIA
 import onepassword as OP
 from config import CFG, VERSION
@@ -196,6 +197,7 @@ def request_problem(headers, mutating):
 CORE = ["ref", "company", "role", "status", "fit_score", "priority", "source", "updated_at"]
 
 _lock = threading.Lock()
+autopilot = AP.Autopilot(sys.modules[__name__])
 
 def now():
     return CFG.now().isoformat(timespec="seconds")
@@ -1241,7 +1243,8 @@ def _tailor_job_resume_locked_ref(ref, b, actor="resume-tailor", client_ip=None)
     else:
         if not master_text:
             raise ValueError("No master.md found at %s. Create it first via POST /api/resumes/master." % master_resume_path())
-        res = RES.tailor_resume(master_text, j, profile=CFG.profile, rules=rules, style=style)
+        res = RES.tailor_resume(master_text, j, profile=CFG.profile, rules=rules, style=style,
+                                focus=b.get("focus"))
         tailored_md = res["markdown"]
         analysis = res["analysis"]
         guard = res["guard"]
@@ -1936,6 +1939,7 @@ def _draft_job_answers_locked_ref(ref, b=None, actor="ai-draft"):
         include_why_company=include_why,
         force=force,
         llm_cfg=CFG.llm,
+        instructions=b.get("instructions"),
     )
 
     drafted = res.get("drafted") or []
@@ -2040,6 +2044,7 @@ def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
         # Default cover_letter=True so pressing Prepare/Apply builds BOTH tailored CV PDF & tailored Cover Letter PDF!
         resume_res = tailor_job_resume_unlocked(ref, {
             "style": b.get("style") or (prior or {}).get("style"),
+            "focus": b.get("focus"),
             "markdown": saved_md,
             "_saved_role": prior.get("role_fingerprint") if saved_md else None,
             "cover_letter": b.get("cover_letter", True) is not False,
@@ -2053,6 +2058,7 @@ def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
     if want_ai is True or (want_ai is not False and bool(CFG.llm.get("url") and CFG.llm.get("model"))):
         ai_res = draft_job_answers_unlocked(ref, {
             "force": bool(b.get("force_answers", False)),
+            "instructions": b.get("instructions"),
             "include_why_company": bool(b.get("include_why_company", False)),
         }, actor=actor)
 
@@ -2488,9 +2494,14 @@ class H(BaseHTTPRequestHandler):
             extra.setdefault("Vary", "Origin")
         for k, v in extra.items():
             self.send_header(k, v)
-        self.end_headers()
-        if self.command != "HEAD" and body:
-            self.wfile.write(body)
+        try:
+            self.end_headers()
+            if self.command != "HEAD" and body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # A browser navigating away can abandon the in-flight response.
+            # Never send a second (500) response on that closed socket.
+            self.close_connection = True
 
     def do_OPTIONS(self):
         if self.refuse(True):
@@ -2675,6 +2686,8 @@ class H(BaseHTTPRequestHandler):
             self.send(500, {"error": "internal server error"})
 
     def route_get(self, c, p, q):
+        if p == "/api/autopilot":
+            return self.send(200, autopilot.status(c))
         if p == "/api/health":
             disp = CFG.display()
             payload = {"ok": True, "version": VERSION, "app_name": disp["app_name"], "display_name": disp["display_name"],
@@ -2935,6 +2948,8 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, out)
 
     def route_mutate(self, c, method, p, b, actor):
+        if p == "/api/autopilot" and method == "POST":
+            return self.send(200, autopilot.command(c, b))
         m = re.match(r"^/api/jobs/([A-Za-z0-9\-]+)$", p)
         if m and method in ("PATCH", "POST"):
             j = patch_job(c, m.group(1), b, actor)
@@ -3259,6 +3274,7 @@ if __name__ == "__main__":
     CFG.require_python()
     apply_runtime()
     init()
+    threading.Thread(target=autopilot.serve, name="autopilot", daemon=True).start()
     ts = []
     for a in BIND:
         t = threading.Thread(target=serve, args=(a,), daemon=True); t.start(); ts.append(t)

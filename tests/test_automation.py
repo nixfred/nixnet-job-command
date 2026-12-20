@@ -32,6 +32,16 @@ import user_md as UMD  # noqa: E402
 
 
 class AutomationUnitTests(unittest.TestCase):
+    def test_navigation_disconnect_does_not_retry_writing_closed_socket(self):
+        h = mock.Mock(headers={}, command="GET", close_connection=False)
+        h.wfile.write.side_effect = BrokenPipeError
+        server.H.send(h, 200, {"mode": "paused"})
+        self.assertTrue(h.close_connection)
+        h.wfile.write.assert_called_once()
+        h.wfile.write.side_effect = OSError("other transport failure")
+        with self.assertRaises(OSError):
+            server.H.send(h, 200, {})
+
     def test_ref_inventory_counts_sparse_imports_without_enumerating_gaps(self):
         high = 10 ** 34
         jobs = [{"ref": "J-%s" % ref} for ref in (high, 1, 3, 3, 4)]
@@ -569,6 +579,19 @@ class AutomationApiTests(unittest.TestCase):
                 return e.code, json.loads(raw)
             except Exception:
                 return e.code, raw
+
+    def test_autopilot_api_starts_paused_and_blocks_example_runs(self):
+        code, info = self.req("GET", "/api/autopilot")
+        self.assertEqual(code, 200)
+        self.assertEqual(info["mode"], "paused")
+        self.assertTrue(info["setup"])
+        self.assertIsNone(info["active"])
+        code, _ = self.req("POST", "/api/autopilot", {"action": "start"})
+        self.assertEqual(code, 400)
+        code, saved = self.req("POST", "/api/autopilot", {"action": "save", "settings": {"daily_limit": 3, "roles": "SE"}})
+        self.assertEqual(code, 200)
+        self.assertEqual(saved["settings"]["daily_limit"], 3)
+        self.assertEqual(saved["mode"], "paused")
 
     def test_queue_packet_and_preparation_agree_after_rebuild_or_role_change(self):
         _, identity_packet = self.req("GET", "/api/jobs/J-002/packet")

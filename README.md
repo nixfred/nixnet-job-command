@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.6.0-7ff9bc?style=flat-square&labelColor=070707" alt="0.6.0">
+  <img src="https://img.shields.io/badge/version-0.9.0-7ff9bc?style=flat-square&labelColor=070707" alt="0.9.0">
   <img src="https://img.shields.io/badge/python-3.9%2B-0c9793?style=flat-square&labelColor=070707" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/deps-stdlib%20only-17a07e?style=flat-square&labelColor=070707" alt="stdlib only">
   <img src="https://img.shields.io/badge/license-MIT-52ca9a?style=flat-square&labelColor=070707" alt="MIT">
@@ -26,7 +26,7 @@
   </picture>
 </p>
 
-NixNet Job Command is a **scaffold**, not a bot that applies for you. You bring your own AI agents (or your own eyes) to hunt. This app is the command center they dump into: one queue, one Stretch lane, custom answers for every posting, company limits, receipts, hiring-manager contacts, and a daily progress graph you can screenshot for a mentor or for friends and family.
+NixNet Job Command finds jobs on public employer boards and prepares a tailored application for each match. You can also add roles yourself or import them from your agents. Track custom answers, company limits, receipts, contacts and progress in one place.
 
 It is a local Python and SQLite web app. No cloud account, no telemetry, no pip dependencies to run it. Default bind is `127.0.0.1:8742`.
 
@@ -34,13 +34,13 @@ It is a local Python and SQLite web app. No cloud account, no telemetry, no pip 
 
 ---
 
-## This is a scaffold. Bring your own agents.
+## How the search works
 
 A job hunt dies in two places: you cannot find enough of the right roles, and you stall when it is time to apply. Most tools try to "auto-apply." That is a good way to get rejected, and a great way to violate a company's "no automation / no AI-submitted applications" rule.
 
 NixNet Job Command takes the other path.
 
-- **Agents hunt.** They read LinkedIn, Gmail, texts, X, career boards, and startup lists, then post roles into the tracker.
+- **Autopilot checks public boards.** Optional agents can bring in roles from job alerts, career pages and startup lists.
 - **The system organizes.** Dedupe, fit scores, company caps, Stretch vs. the main queue, and a next-up apply flow.
 - **The system preps.** Per-job answers, a portable 1Password Identity, a contact card, a receipt slot.
 - **You submit.** A human opens the real form, reviews the answers, pastes, and clicks. That is the whole point.
@@ -134,6 +134,20 @@ Every inbound role hits the same pipeline: sweep, **dedupe** (same URL, or same 
 
 ![Apply queue](docs/screenshots/queue.png)
 
+### Schedule a search with Autopilot
+
+Open **Autopilot** (shortcut `7`). It starts paused. The tracker runs one background worker even with the browser closed. Set up your profile and master resume first.
+
+1. Check your target titles, locations, base pay and daily preparation limit. Use `|` between alternatives, including locations that contain commas. Industry filters look for keywords in the title or description. A title match earns 60 points, with up to 40 more for the share of recognized job keywords in your master resume. The score helps prioritize review. It cannot verify every requirement.
+2. Choose sources. Autopilot can use eligible queue roles, including imported alerts, and learn Greenhouse, Ashby and Lever board names from tracked links. To follow another employer, enter one board per line, for example `Acme Cloud = greenhouse:acme`, `Globex AI = ashby:globex` or `Example Labs = lever:examplelabs`. A hosted board URL also works. Supply the company name before `=` to override the board identifier. Autopilot does not read your mailbox or sign in to job sites.
+3. Set resume emphasis to reorder existing experience. AI writing preferences guide open-ended drafts when a model is configured. They cannot add qualifications to your resume.
+4. **Preview** checks live postings and records a report without saving edits, adding jobs, using daily slots or preparing documents. **Save** updates the rules. **Run once** saves and runs them once. **Start schedule** saves the rules and runs immediately, then every two hours by default. Each cycle checks up to eight boards and verifies up to 24 postings, rotating sources between runs.
+5. A match requires a live employer posting with a description, the requested role and location, and a stated annual range reaching your pay floor. Enable undisclosed pay to consider unknown ranges. The worker skips duplicates, paused employers, Stretch roles, manual stops and edited resumes. It reserves a daily slot before each document build, including failed builds. The limit resets on the tracker's local calendar date.
+6. **Pause** keeps the next scheduled time. **Resume** uses that time or runs immediately if overdue. **Stop** clears the schedule. A current network or preparation step can finish first. The last six reports show matches, skipped reasons, failures and roles needing review.
+7. **Autofill for review** rechecks a ready role and opens one form through the browser extension. Sign-in, missing facts, consent, final review and submission remain yours.
+
+The HTTP interface uses `GET /api/autopilot` for state and `POST /api/autopilot` with an `X-Actor` header and a JSON body such as `{"action":"preview","settings":{"daily_limit":3}}`. Supported actions are `save`, `preview`, `run`, `start`, `pause` and `stop`. Settings are optional. Read the current state for field names.
+
 ### Prepare a batch for review
 
 1. Set up your profile and master resume. In the apply queue, use search or the status filters to narrow the list.
@@ -224,7 +238,7 @@ Company limits and skips live in the same system. If a company caps you at three
 
 - **Today page** with a next-up card, streak, and a first-run setup checklist
 - **Apply queue** with search, keyboard (`o` open, `c` copy next answer, `a` applied), and a next-up flow
-- **Keyboard and paste first**: `1`–`6` switch tabs, `⌘K` opens a command bar, and pasting a job link anywhere adds the role
+- **Keyboard and paste first**. Keys `1` to `7` switch tabs, `⌘K` opens a command bar, and pasting a job link anywhere adds the role
 - **Stretch** for roles you still want that are not a top fit
 - **Custom answers** per JD, copy buttons, in-place edit
 - **Gmail receipts** matched back to the job (the app does not send mail)
@@ -316,7 +330,7 @@ The hexagon and wordmark in `brand/` are the official nixfred marks, copied unmo
 
 ## Status
 
-v0.8.1 runs on Python 3.9+ and the standard library. The UI ships prebuilt. For issues and pull requests, see [CONTRIBUTING.md](CONTRIBUTING.md). The screenshots use the fictional example seed.
+v0.9.0 runs on Python 3.9+ and the standard library. The UI ships prebuilt. For issues and pull requests, see [CONTRIBUTING.md](CONTRIBUTING.md). The screenshots use the fictional example seed.
 
 ## License
 

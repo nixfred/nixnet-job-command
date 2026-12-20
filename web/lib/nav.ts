@@ -1,4 +1,4 @@
-// Six top-level places, each on a number key (1–6). Everything else lives under one of them:
+// Seven top-level places, each on a number key. Keep existing shortcuts stable.
 // Stretch under Queue, the job page and Referrals under Pipeline, the setup pages under Settings.
 export const NAV = [
   { href: "/", label: "today", key: "1", also: [] as string[] },
@@ -7,6 +7,7 @@ export const NAV = [
   { href: "/progress", label: "progress", key: "4", also: [] as string[] },
   { href: "/answers", label: "answers", key: "5", also: [] as string[] },
   { href: "/settings", label: "settings", key: "6", also: ["/identity", "/rules", "/skills", "/limits", "/feedback", "/data"] },
+  { href: "/autopilot", label: "autopilot", key: "7", also: [] as string[] },
 ] as const
 
 // Pages under Settings, in the order the hub lists them.
@@ -20,7 +21,7 @@ export const SETTINGS_PAGES = [
 ] as const
 
 // Every page the app has, for old #/ links.
-const ROUTES = ["/", "/queue", "/stretch", "/jobs", "/job", "/referrals", "/progress", "/answers", "/settings", "/identity", "/rules", "/skills", "/limits", "/feedback", "/data"]
+const ROUTES = ["/", "/queue", "/autopilot", "/stretch", "/jobs", "/job", "/referrals", "/progress", "/answers", "/settings", "/identity", "/rules", "/skills", "/limits", "/feedback", "/data"]
 
 // The top-level tab a path belongs to.
 export function navFor(pathname: string) {

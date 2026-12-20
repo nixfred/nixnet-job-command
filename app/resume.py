@@ -393,12 +393,18 @@ def _pick_variant(variants, archetype, default_val=""):
     return variants.get("default") or next(iter(variants.values()))
 
 
-def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_projects=5, max_bullets_recent=5, max_bullets_older=3):
+def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_projects=5, max_bullets_recent=5, max_bullets_older=3, focus=None):
     """Build a tailored plain-text Markdown CV + match report from master.md for one job."""
     master = parse_master_md(master_text)
     analysis = extract_jd_keywords(job, master, profile=profile)
     arch = analysis["archetype"]
+    # Weight existing evidence only. Preferences never become new resume text.
     matched = analysis["matched"]
+    ranked_terms = list(matched)
+    if isinstance(focus, list):
+        for term in focus[:30]:
+            if isinstance(term, str) and term.strip() and len(term) <= 80:
+                ranked_terms.extend([term] * 2)
     chosen_style = (style or master.get("style") or "clean-blue").strip().lower()
     if chosen_style not in STYLES:
         chosen_style = "clean-blue"
@@ -412,7 +418,7 @@ def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_pr
         bullets = role.get("bullets") or []
         scored = []
         for bi, b in enumerate(bullets):
-            sc = _score_text(b["text"], b["tags"], matched, arch)
+            sc = _score_text(b["text"], b["tags"], ranked_terms, arch)
             scored.append((0 if b["pinned"] else 1, -sc, bi, b["text"]))
         scored.sort()
         limit = max_bullets_recent if idx < 2 else max_bullets_older
@@ -428,7 +434,7 @@ def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_pr
     # Score & pick top projects
     scored_proj = []
     for pi, p in enumerate(master["projects"]):
-        sc = _score_text(p["name"] + " " + p["text"], p["tags"], matched, arch)
+        sc = _score_text(p["name"] + " " + p["text"], p["tags"], ranked_terms, arch)
         scored_proj.append((-sc, pi, p))
     scored_proj.sort()
     tailored_projects = [x[2] for x in scored_proj[:max_projects]]
@@ -437,7 +443,7 @@ def tailor_resume(master_text, job, profile=None, rules=None, style=None, max_pr
     scored_skills = []
     for gi, g in enumerate(master["skills"]):
         g_blob = g["category"] + " " + " ".join(g["items"])
-        sc = _score_text(g_blob, g["tags"], matched, arch)
+        sc = _score_text(g_blob, g["tags"], ranked_terms, arch)
         items_scored = []
         for ii, it in enumerate(g["items"]):
             hit = 1 if any(_term_rx(m) and _term_rx(m).search(it) for m in matched) else 0

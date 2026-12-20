@@ -83,12 +83,13 @@ export function GoalMeter({ value, goal, className }: { value: number; goal: num
 }
 
 const HINTS: Record<string, { mode: string; keys: string; tone?: "hot" }> = {
-  "/": { mode: "today", keys: "⏎ start session · ⌘K command · 1–6 switch · paste a link to add a role" },
+  "/": { mode: "today", keys: "⏎ start session · ⌘K command · 1 to 7 switch · paste a link to add a role" },
+  "/autopilot": { mode: "autopilot", keys: "2 apply queue · 7 autopilot · ⌘K command" },
   "/queue": { mode: "apply", keys: "o open form · c copy next answer · a applied → next · s skip · ← → move · ⌘K command", tone: "hot" },
-  "/jobs": { mode: "pipeline", keys: "⌘K command · 1–6 switch · paste a link to add a role" },
-  "/progress": { mode: "progress", keys: "⌘K command · 1–6 switch" },
-  "/answers": { mode: "answers", keys: "⌘K command · 1–6 switch" },
-  "/settings": { mode: "settings", keys: "⌘K command · 1–6 switch" },
+  "/jobs": { mode: "pipeline", keys: "⌘K command · 1 to 7 switch · paste a link to add a role" },
+  "/progress": { mode: "progress", keys: "⌘K command · 1 to 7 switch" },
+  "/answers": { mode: "answers", keys: "⌘K command · 1 to 7 switch" },
+  "/settings": { mode: "settings", keys: "⌘K command · 1 to 7 switch" },
 }
 
 function StatusLine() {
@@ -141,7 +142,7 @@ function Trail() {
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { data } = useStats()
   const route = usePathname().replace(/\/+$/, "")
-  const isQueue = route === "/queue" || route === "/stretch"
+  const fixedWorkspace = route === "/queue" || route === "/stretch" || route === "/autopilot"
   const router = useRouter()
   const [open, setOpen] = React.useState(false)
 
@@ -204,8 +205,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <small className="font-mono text-[11px] text-muted-foreground">{data?.brand ?? "nixfred"}</small>
             </span>
           </Link>
-          <span className="hidden h-5 w-px bg-border lg:block" aria-hidden="true" />
-          <NavLinks className="hidden items-center gap-0.5 lg:flex" />
+          <span className="hidden h-5 w-px bg-border min-[1180px]:block" aria-hidden="true" />
+          <NavLinks className="hidden items-center gap-0.5 min-[1180px]:flex" />
           <div className="ml-auto flex items-center gap-1.5 font-mono text-xs text-muted-foreground sm:gap-3">
             {data && (
               <>
@@ -228,7 +229,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </button>
             <Sheet open={open} onOpenChange={setOpen}>
               <SheetTrigger asChild>
-                <Button variant="outline" size="icon" className="lg:hidden" aria-label="Menu">
+                <Button variant="outline" size="icon" className="min-[1180px]:hidden" aria-label="Menu">
                   <MenuIcon />
                 </Button>
               </SheetTrigger>
@@ -242,7 +243,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
-      <main className={isQueue
+      <main className={fixedWorkspace
         ? "mx-auto flex h-[calc(100dvh-57px)] max-w-[1680px] flex-col gap-3 px-3 py-3 md:h-[calc(100dvh-85px)] md:px-5 md:py-4"
         : "mx-auto max-w-7xl px-4 pt-6 pb-24 md:px-6"}>
         <Trail />

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 - 2026-12-19
+
+Milestone `milestone/job-command-autopilot-2026-12-19`.
+
+- Autopilot starts paused. It scans public Greenhouse, Ashby and Lever boards and checks eligible queue entries against current employer postings, profile preferences and resume evidence.
+- Preview matches without changing jobs. Save, run once, schedule, pause, resume or stop from the new Autopilot page. The tracker stores the schedule, daily preparation attempts and recent results across restarts.
+- Matching roles receive tailored documents and answers. The extension can fill one ready form for review. The worker never submits an application.
+- Added `GET /api/autopilot` and `POST /api/autopilot` for status, search preferences and controls. See the README for actions and limits.
+
 ## 0.8.1 - 2026-12-19
 
 - The apply queue now shows matching roles alongside application materials and actions. Prepare all eligible matches in order, stop between roles and open one ready form for review. Recording an application requires confirmation.

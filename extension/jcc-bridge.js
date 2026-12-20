@@ -2,7 +2,7 @@
 // live and can trigger 1-click "Prepare & Autofill" launches onto any ATS tab across Tailscale.
 
 (function () {
-  const EXT_VERSION = "0.8.1";
+  const EXT_VERSION = "0.9.0";
 
   function isJccPage() {
     if (document.documentElement.dataset.njcApp === "1") return true;
