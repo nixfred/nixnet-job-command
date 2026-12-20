@@ -11,7 +11,7 @@ export const companyState = (policy: Policy | undefined, name: string) => policy
 export const isPaused = (policy: Policy | undefined, name: string) => !!companyState(policy, name)?.paused
 
 export const toApplyQueue = (jobs: Job[], policy: Policy | undefined) =>
-  jobs.filter((j) => j.status === "To apply" && !isPaused(policy, j.company) && !isStretch(j))
+  jobs.filter((j) => j.status === "To apply" && !j.company_paused && !isPaused(policy, j.company) && !isStretch(j))
 export const stretchApplyQueue = (jobs: Job[]) => jobs.filter((j) => j.status === "To apply" && isStretch(j))
 
 export const CLOSE_REASON = "Not accepting applications"

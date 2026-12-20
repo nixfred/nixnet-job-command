@@ -43,7 +43,7 @@ export async function api<T = unknown>(
   try {
     r = await fetch(path, {
       ...rest,
-      headers: { "content-type": "application/json", ...headers },
+      headers: { "content-type": "application/json", ...(opts.method && opts.method !== "GET" ? { "X-Actor": "web" } : {}), ...headers },
       body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
     })
   } catch (e) {
@@ -84,7 +84,7 @@ export function launchExtensionApply(opts: {
       return
     }
     const requestId = "njc-" + Math.random().toString(36).slice(2)
-    const timeoutMs = opts.prepareFirst ? 60000 : 4000
+    const timeoutMs = opts.prepareFirst ? 60000 : 15000
     const timer = window.setTimeout(() => {
       window.removeEventListener("message", onMsg)
       resolve({ ok: false, error: "Extension did not respond in time" })

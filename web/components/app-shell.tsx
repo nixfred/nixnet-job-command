@@ -140,6 +140,8 @@ function Trail() {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { data } = useStats()
+  const route = usePathname().replace(/\/+$/, "")
+  const isQueue = route === "/queue" || route === "/stretch"
   const router = useRouter()
   const [open, setOpen] = React.useState(false)
 
@@ -192,7 +194,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         Skip to content
       </a>
       <header data-app-header className="sticky top-0 z-30 border-b bg-surface/95 backdrop-blur">
-        <div className="flex h-14 items-center gap-4 px-4 md:px-5">
+        <div className="flex h-14 items-center gap-2 px-3 sm:gap-4 md:px-5">
           <Link href="/" className="flex items-center gap-2.5 whitespace-nowrap text-foreground">
             {/* The logo is a runtime setting served by the backend, so a plain img. */}
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -204,11 +206,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </Link>
           <span className="hidden h-5 w-px bg-border lg:block" aria-hidden="true" />
           <NavLinks className="hidden items-center gap-0.5 lg:flex" />
-          <div className="ml-auto flex items-center gap-3 font-mono text-xs text-muted-foreground">
+          <div className="ml-auto flex items-center gap-1.5 font-mono text-xs text-muted-foreground sm:gap-3">
             {data && (
               <>
                 <GoalMeter value={data.applied_today} goal={data.goal} className="hidden sm:inline-flex" />
-                <span className="hidden sm:inline">
+                <span className="hidden xl:inline">
                   streak <b className="text-mint">{data.streak}</b>
                 </span>
               </>
@@ -222,7 +224,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             >
               <span className="text-mint">&gt;</span>
               <span className="hidden xl:inline">command</span>
-              <span className="rounded border border-input px-1 text-[10px]">⌘K</span>
+              <span className="hidden rounded border border-input px-1 text-[10px] min-[375px]:inline">⌘K</span>
             </button>
             <Sheet open={open} onOpenChange={setOpen}>
               <SheetTrigger asChild>
@@ -240,7 +242,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
-      <main className="mx-auto max-w-7xl px-4 pt-6 pb-24 md:px-6">
+      <main className={isQueue
+        ? "mx-auto flex h-[calc(100dvh-57px)] max-w-[1680px] flex-col gap-3 px-3 py-3 md:h-[calc(100dvh-85px)] md:px-5 md:py-4"
+        : "mx-auto max-w-7xl px-4 pt-6 pb-24 md:px-6"}>
         <Trail />
         {children}
       </main>

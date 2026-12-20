@@ -134,7 +134,15 @@ Every inbound role hits the same pipeline: sweep, **dedupe** (same URL, or same 
 
 ![Apply queue](docs/screenshots/queue.png)
 
-The apply queue is a session, not a spreadsheet. Search it, skip a company until a date, open the real posting, copy answers, and mark applied. Keyboard included.
+### Prepare a batch for review
+
+1. Set up your profile and master resume. In the apply queue, use search or the status filters to narrow the list.
+2. Choose **Prepare all** or **Prepare matches**. The count shows eligible roles. Each gets a tailored resume, a cover letter and custom answers. Stay on the queue while preparation runs. **Stop after this role** leaves the rest for later.
+3. Review missing fields and flagged drafts. **Shared facts** saves an answer for matching questions across roles. Use it only for answers you want to reuse.
+4. Choose **Open next ready** to open one form for review. With the extension connected, **Prepare & autofill** also works for a single role. Without it, the form opens for manual entry.
+5. Check the files and answers on the employer's form. Handle sign-in, consent and submission yourself. Choose **Mark applied** only after you have confirmation.
+
+**Ready** means the saved checks passed. Live forms can still ask for more information. Batch preparation skips paused companies, Stretch roles, existing completed packets and hand-edited resumes.
 
 ![Stretch](docs/screenshots/stretch.png)
 
@@ -308,7 +316,7 @@ The hexagon and wordmark in `brand/` are the official nixfred marks, copied unmo
 
 ## Status
 
-v0.5.1. Python 3.9+ and the standard library only to run it; the UI ships prebuilt. Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). The screenshots above use the fictional example seed, not real people or companies.
+v0.8.1 runs on Python 3.9+ and the standard library. The UI ships prebuilt. For issues and pull requests, see [CONTRIBUTING.md](CONTRIBUTING.md). The screenshots use the fictional example seed.
 
 ## License
 

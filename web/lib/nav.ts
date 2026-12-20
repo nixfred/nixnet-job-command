@@ -33,8 +33,13 @@ export function legacyHashToPath(hash: string): string | null {
   const m = hash.match(/^#\/?(.*)$/)
   if (!m || !hash.startsWith("#/")) return null
   const [route, arg] = m[1].split("/")
-  if (arg && (route === "job" || route === "queue" || route === "stretch"))
-    return "/" + route + "?ref=" + encodeURIComponent(decodeURIComponent(arg))
+  if (arg && (route === "job" || route === "queue" || route === "stretch")) {
+    try {
+      return "/" + route + "?ref=" + encodeURIComponent(decodeURIComponent(arg))
+    } catch {
+      return null
+    }
+  }
   if (route === "") return "/"
   return ROUTES.includes("/" + route) ? "/" + route : null
 }

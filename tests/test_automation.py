@@ -32,6 +32,95 @@ import user_md as UMD  # noqa: E402
 
 
 class AutomationUnitTests(unittest.TestCase):
+    def test_ref_inventory_counts_sparse_imports_without_enumerating_gaps(self):
+        high = 10 ** 34
+        jobs = [{"ref": "J-%s" % ref} for ref in (high, 1, 3, 3, 4)]
+        # Fail fast if a regression ever tries to walk the whole ID space.
+        with mock.patch.object(server, "range", create=True, side_effect=AssertionError("unbounded range")):
+            inventory = server.ref_inventory(jobs)
+        self.assertEqual(inventory["unused_count"], high - 4)
+        self.assertEqual(inventory["unused_ranges"], ["J-002", "J-005 to J-%d" % (high - 1)])
+
+    def test_readiness_requires_active_role_valid_documents_and_resolved_fields(self):
+        job = dict(status="To apply", company="Acme", role="Engineer", ref="J-501",
+                   jd="Build Python services.", apply_url="https://example.com/501")
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "Acme_J-501.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            cv = {"pdf_file": pdf.name, "pdf_path": str(pdf)}
+            for changes, docs in [
+                ({}, None),
+                ({"status": "Applied"}, cv),
+                ({"status": "Closed"}, cv),
+                ({"company_paused": True}, cv),
+                ({"form_probe": {"live": False}}, cv),
+                ({"form_probe": {"needs_login": True}}, cv),
+                ({"form_probe": {"has_bot_gate": True}}, cv),
+                ({"jd": ""}, cv),
+                ({"apply_url": "not a URL"}, cv),
+                ({"questions": [{"type": "file", "label": "Cover Letter", "required": True}]}, cv),
+                ({}, dict(cv, guard={"ok": False, "issues": ["Unsupported claim"]})),
+                ({}, dict(cv, cover_letter={"rule_hits": [{"phrase": "unsupported"}]})),
+            ]:
+                with self.subTest(changes=changes, docs=docs):
+                    packet = AF.build_packet(dict(job, **changes), resume_bundle=docs)
+                    self.assertFalse(packet["readiness"]["ready_for_autofill"])
+                    self.assertNotIn("ready", packet["blocker_tags"])
+                    self.assertNotEqual(packet["fill_mode"], "auto_ready")
+                    self.assertTrue(packet["stop_reasons"])
+            packet = AF.build_packet(dict(job, questions=[
+                {"label": "Cover letter", "type": "file", "required": False},
+                {"label": "I consent to terms", "type": "checkbox", "required": True},
+            ]), resume_bundle=cv)
+            self.assertTrue(packet["readiness"]["ready_for_autofill"])
+            self.assertEqual(packet["stop_reasons"], [])
+            self.assertIn("consent_waiting", packet["blocker_tags"])
+            self.assertEqual(packet["field_plan"][1]["action"], "human_consent")
+            cleared = dict(job, hand_fill_cleared_at="2026-01-02",
+                           form_probe={"probed_at": "2026-01-01", "needs_login": True},
+                           last_fill_report={"at": "2026-01-01", "ok": False, "blockers": [{"kind": "captcha"}]})
+            self.assertTrue(AF.build_packet(cleared, resume_bundle=cv)["readiness"]["ready_for_autofill"])
+            cleared["form_probe"]["probed_at"] = "2026-01-03"
+            self.assertFalse(AF.build_packet(cleared, resume_bundle=cv)["readiness"]["ready_for_autofill"])
+
+    def test_specific_experience_and_source_must_have_evidence(self):
+        questions = ["How many years of experience do you have with Rust?",
+                     "How many years of Rust experience do you have?",
+                     "Years of experience in Rust", "How did you hear about us?", "Passport country"]
+        job = dict(company="Acme", role="Engineer", source="Added by hand",
+                   custom_answers=[{"id": "experience", "q": "What experience?", "a": "General essay."}],
+                   questions=[{"label": q, "type": "text", "required": True} for q in questions])
+        facts = [{"q": "Years of relevant experience", "a": "10"}]
+        pkt = AF.build_packet(job, facts=facts, identity_setting={"fields": [{"label": "Country", "value": "USA"}]})
+        self.assertEqual([f["action"] for f in pkt["field_plan"]], ["ask_human"] * len(questions))
+        self.assertFalse(AIA.is_draftable_question(questions[0], "textarea"))
+        facts.append({"q": questions[0], "a": "2"})
+        job["source"] = "Indeed search, read 2026-03-15"
+        plan = AF.build_packet(job, facts=facts)["field_plan"]
+        self.assertEqual(plan[0]["value"], "2")
+        self.assertEqual(plan[3]["value"], "Indeed")
+        job["questions"][3].update(type="select", options=["Company Website", "LinkedIn"])
+        self.assertEqual(AF.build_packet(job, facts=facts)["field_plan"][3]["action"], "ask_human")
+
+    def test_filler_checks_readiness_before_navigating(self):
+        sys.path.insert(0, str(REPO / "builder"))
+        import form_filler as FF
+        import auto_prep as AP
+        ctx = mock.Mock()
+        packet = dict(status="To apply", can_prepare=True, apply_url="https://example.com/apply")
+        with mock.patch.object(FF, "api_call", side_effect=[packet, {"ok": False, "live": False}]):
+            self.assertFalse(FF.fill_one_job(ctx, "local", "J-001", "unused")["ok"])
+        with mock.patch.object(FF, "api_call", return_value=dict(packet, status="Interview scheduled")) as api:
+            self.assertFalse(FF.fill_one_job(ctx, "local", "J-001", "unused")["ok"])
+            self.assertEqual(api.call_count, 1)
+        ctx.new_page.assert_not_called()
+        args = mock.Mock(refs=[], include_stretch=False, force_crawl=False, probe_only=False, starred=False, ats="", top=1)
+        with mock.patch.object(AP, "api", return_value=[
+            {"ref": "J-001", "can_prepare": False}, {"ref": "J-002", "company_paused": True},
+            {"ref": "J-003", "stretch": "1"}, {"ref": "J-004", "can_prepare": True}
+        ]):
+            self.assertEqual([j["ref"] for j in AP.pick_targets("local", args)], ["J-004"])
+
     def test_user_md_export_and_parse_roundtrip(self):
         profile = {
             "display_name": "Alex Rivera",
@@ -141,7 +230,7 @@ class AutomationUnitTests(unittest.TestCase):
             {"label": "I certify and agree to the privacy notice", "name": "consent", "type": "checkbox", "required": True},
             {"label": "Favorite obscure benchmark?", "name": "q99", "type": "input_text", "required": True},
         ]
-        job_gh = {"ref": "J-1", "company": "Acme", "role": "SE", "ats": "Greenhouse", "apply_url": "https://boards.greenhouse.io/acme/jobs/1", "questions": questions}
+        job_gh = {"ref": "J-1", "company": "Acme", "role": "SE", "source": "LinkedIn", "ats": "Greenhouse", "apply_url": "https://boards.greenhouse.io/acme/jobs/1", "questions": questions}
         pkt_gh = AF.build_packet(job_gh, profile=profile, facts=facts, identity_setting=ident_setting)
         self.assertEqual(pkt_gh["identity"]["name_mode"], "preferred")
         self.assertEqual(pkt_gh["identity"]["first_name"], "Alex")
@@ -340,12 +429,17 @@ class AutomationUnitTests(unittest.TestCase):
             "questions": [
                 {"label": "Link to Resume URL", "name": "resume_url", "type": "input_text", "required": False},
                 {"label": "Upload Resume/CV", "name": "resume_file", "type": "input_file", "required": True},
+                {"label": "Proof of address", "name": "proof", "type": "file", "required": True},
+                {"label": "Attach", "name": "cover_letter", "type": "file", "required": False},
             ],
         }
         pkt = AF.build_packet(job, profile={"display_name": "Alex Rivera"}, facts=[], identity_setting={"fields": []})
         by_name = {f["name"]: f for f in pkt["field_plan"]}
         self.assertNotEqual(by_name["resume_url"]["action"], "upload")
         self.assertEqual(by_name["resume_file"]["action"], "upload")
+        self.assertEqual(by_name["proof"]["action"], "ask_human")
+        self.assertTrue(pkt["missing_facts"][0]["document"])
+        self.assertEqual(by_name["cover_letter"]["action"], "skip_optional")
 
         # Custom cover_letter preserves double newlines between paragraphs
         cl = CA.cover_letter({"company": "Acme Cloud", "role": "Solutions Engineer", "jd": "Kubernetes and Python"})
@@ -375,7 +469,7 @@ class AutomationUnitTests(unittest.TestCase):
             {"label": "Longitude", "name": "longitude", "type": "input_hidden", "required": True},
             {"label": "Latitude", "name": "latitude", "type": "input_hidden", "required": True},
         ]
-        job = {"ref": "J-871", "company": "Acme", "role": "SA", "ats": "Greenhouse", "apply_url": "https://boards.greenhouse.io/acme/jobs/1", "questions": questions}
+        job = {"ref": "J-871", "company": "Acme", "role": "SA", "source": "LinkedIn", "ats": "Greenhouse", "apply_url": "https://boards.greenhouse.io/acme/jobs/1", "questions": questions}
         pkt = AF.build_packet(job, profile=profile, facts=facts, identity_setting=ident_setting)
         by_name = {f["name"]: f for f in pkt["field_plan"]}
         self.assertEqual(by_name["q_li"]["value"], "https://www.linkedin.com/in/alexrivera")
@@ -475,6 +569,84 @@ class AutomationApiTests(unittest.TestCase):
                 return e.code, json.loads(raw)
             except Exception:
                 return e.code, raw
+
+    def test_queue_packet_and_preparation_agree_after_rebuild_or_role_change(self):
+        _, identity_packet = self.req("GET", "/api/jobs/J-002/packet")
+        self.assertEqual(identity_packet["identity"]["first_name"], "Alex")
+        self.assertEqual(identity_packet["identity"]["last_name"], "Rivera")
+
+        def fake_pdf(html_path, pdf_path):
+            Path(pdf_path).write_bytes(b"%PDF-1.4\n")
+            return {"ok": True}
+
+        def assert_ready(ref, expected):
+            code, packet = self.req("GET", "/api/jobs/%s/packet" % ref)
+            self.assertEqual(code, 200)
+            _, jobs = self.req("GET", "/api/jobs")
+            job = next(j for j in jobs if j["ref"] == ref)
+            _, tri = self.req("GET", "/api/queue/triage")
+            self.assertEqual(expected, packet["readiness"]["ready_for_autofill"], packet["stop_reasons"])
+            self.assertEqual(expected, "ready" in job["blocker_tags"])
+            self.assertEqual(expected, ref in [j["ref"] for j in tri["next_ready"]])
+            self.assertEqual(job["fill_mode"], packet["fill_mode"])
+            self.assertEqual(job["status"], "To apply")
+            self.assertFalse(job.get("date_applied"))
+            return job
+
+        master = (REPO / "resumes" / "master.example.md").read_text()
+        self.req("POST", "/api/resumes/master", {"markdown": master})
+        ref = "J-" + "0" * 33 + "77"
+        path = "/api/jobs/" + ref
+        code, job = self.req("POST", "/api/jobs", {
+            "ref": ref, "company": "Acme Fixture", "role": "Solutions Engineer",
+            "apply_url": "https://example.com/jobs/test", "jd": "Build Python services",
+            "questions": [{"label": "Cover Letter", "type": "file", "required": True}],
+        })
+        self.assertEqual(code, 201)
+        self.assertFalse(assert_ready(ref, False)["can_prepare"])  # sample profile
+        profile = mock.patch.object(server.CFG, "profile_path", "fixture.json")
+        profile.start()
+        self.addCleanup(profile.stop)
+        self.assertTrue(assert_ready(ref, False)["can_prepare"])
+        params = {"crawl": False, "ai_answers": False, "queue_only": True}
+        with mock.patch.object(RES, "render_pdf", side_effect=fake_pdf):
+            code, res = self.req("POST", path + "/prepare", params)
+            self.assertEqual(code, 200)
+            self.assertFalse(res["blocked"], res.get("errors"))
+            self.assertFalse(assert_ready(ref, True)["can_prepare"])
+            self.assertTrue(self.req("POST", path + "/prepare", params)[1]["skipped"])
+            self.req("PATCH", path, {"jd": "Build Kubernetes services"})
+            self.assertTrue(assert_ready(ref, False)["can_prepare"])
+            self.req("POST", path + "/prepare", params)
+            assert_ready(ref, True)
+            self.req("POST", path + "/resume/tailor", {"cover_letter": False})
+            self.assertTrue(assert_ready(ref, False)["can_prepare"])
+            _, bundle = self.req("GET", path + "/resume")
+            self.req("POST", path + "/resume/tailor", {"markdown": bundle["markdown"], "cover_letter": True})
+            self.req("PATCH", path, {"role": "Platform Engineer"})
+            self.assertFalse(assert_ready(ref, False)["can_prepare"])
+            self.assertTrue(self.req("POST", path + "/prepare", params)[1]["skipped"])
+            self.assertEqual(self.req("POST", path + "/prepare", {"crawl": False})[0], 400)
+            self.req("POST", path + "/resume/tailor", {"markdown": bundle["markdown"]})
+            self.assertFalse(assert_ready(ref, False)["has_cover_letter_pdf"])
+        # A stale PDF still exists on disk after a text-only rebuild. It cannot authorize a fill.
+        self.req("POST", path + "/resume/tailor", {"render_pdf": False})
+        self.assertFalse(assert_ready(ref, False)["has_tailored_cv"])
+        self.req("PATCH", path, {"status": "On hold"})
+        with mock.patch.object(ATS, "probe_application_form") as probe:
+            self.assertTrue(self.req("POST", path + "/prepare", {"queue_only": True})[1]["skipped"])
+            probe.assert_not_called()
+
+    def test_new_description_refreshes_only_untouched_answers(self):
+        _, job = self.req("POST", "/api/jobs", {"company": "Acme Fixture", "role": "Solutions Engineer"})
+        path = "/api/jobs/" + job["ref"]
+        _, refreshed = self.req("PATCH", path, {"jd": "Kubernetes", "role": "Cloud Architect"})
+        answers = refreshed["custom_answers"]
+        self.assertIn("Cloud Architect", str(answers["items"]))
+        answers["items"][0].update(a="A hand-written answer.", edited=True)
+        self.req("PATCH", path, {"custom_answers": answers})
+        _, edited = self.req("PATCH", path, {"jd": "Python"})
+        self.assertEqual(edited["custom_answers"], answers)
 
     def test_user_md_endpoints_and_auto_refresh(self):
         code, exp = self.req("POST", "/api/user.md/export", {})

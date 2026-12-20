@@ -23,6 +23,8 @@ Stdlib only (Python 3.9+).
 from __future__ import annotations
 
 import datetime
+import hashlib
+from functools import lru_cache
 import html
 import json
 import os
@@ -873,7 +875,7 @@ def safe_stem(job, candidate_name=""):
     """Recruiter-friendly, path-safe base filename, e.g. Alex_Rivera_Acme_Cloud_J-001."""
     who = re.sub(r"[^A-Za-z0-9]+", "_", (candidate_name or "Resume").strip()).strip("_")[:32] or "Resume"
     co = re.sub(r"[^A-Za-z0-9]+", "_", CA.company_name(job)).strip("_")[:28] or "Role"
-    ref = re.sub(r"[^A-Za-z0-9\-]+", "", str(job.get("ref") or "draft"))[:24] or "draft"
+    ref = re.sub(r"[^A-Za-z0-9\-]+", "", str(job.get("ref") or "draft"))[:64] or "draft"
     return "%s_%s_%s" % (who, co, ref)
 
 
@@ -934,6 +936,11 @@ def _strip_host_paths(bundle):
     return data
 
 
+def role_fingerprint(job):
+    fields = [str(job.get(k) or "").strip() for k in ("ref", "company", "role", "jd")]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
 def save_tailored_bundle(
     resumes_dir,
     job,
@@ -944,6 +951,8 @@ def save_tailored_bundle(
     render_pdf_file=True,
     cover_letter=None,
     preserve_cover_letter=True,
+    edited=False,
+    is_example=False,
 ):
     """Write .md, .txt, .html, .meta.json, and (when Chrome is present) .pdf into resumes_dir/tailored/."""
     tailored_dir = os.path.join(resumes_dir, "tailored")
@@ -973,6 +982,9 @@ def save_tailored_bundle(
     pdf_res = render_pdf(html_path, pdf_path) if render_pdf_file else {"ok": False, "skipped": True}
     bundle = {
         "ref": job.get("ref"),
+        "role_fingerprint": role_fingerprint(job),
+        "edited": edited,
+        "is_example": is_example,
         "stem": stem,
         "md_file": md_name,
         "txt_file": txt_name,
@@ -1008,39 +1020,72 @@ def save_tailored_bundle(
             "text": cover_letter["text"],
             "rule_hits": cover_letter.get("rule_hits") or [],
         }
-    elif prior and isinstance(prior.get("cover_letter"), dict):
+    elif (prior and prior.get("role_fingerprint") == bundle["role_fingerprint"]
+          and isinstance(prior.get("cover_letter"), dict)):
         bundle["cover_letter"] = prior["cover_letter"]
 
     UMD.write_atomic(meta_path, json.dumps(_strip_host_paths(bundle), indent=2) + "\n")
     return _hydrate_bundle(bundle, tailored_dir)
 
 
-def load_tailored_bundle(resumes_dir, ref):
-    """Find the most recent tailored CV metadata for `ref` under resumes_dir/tailored/."""
-    tailored_dir = os.path.join(resumes_dir, "tailored")
-    if not os.path.isdir(tailored_dir) or not ref:
-        return None
-    suffix = "_%s.meta.json" % ref
-    matches = [n for n in os.listdir(tailored_dir) if not n.startswith(".") and n.endswith(suffix)]
-    if not matches:
-        return None
-    matches.sort(key=lambda n: os.path.getmtime(os.path.join(tailored_dir, n)), reverse=True)
-    for meta_name in matches:
-        meta_path = os.path.join(tailored_dir, meta_name)
+@lru_cache(maxsize=512)
+def _read_metadata(path, mtime_ns, inode, size):
+    # Atomic replacements change the inode even when timestamps have low precision.
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def bundle_index(resumes_dir, ref=None):
+    """Read the newest metadata per role, never a stray PDF left by a previous build."""
+    folder = os.path.join(resumes_dir, "tailored")
+    newest, files = {}, set()
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                if name.endswith(".pdf") and entry.is_file():
+                    files.add(name)
+                elif name.endswith(".meta.json"):
+                    key = name[:-len(".meta.json")].rsplit("_", 1)[-1]
+                    if ref and key != ref:
+                        continue
+                    st = entry.stat()
+                    candidate = (st.st_mtime_ns, entry.path, st.st_ino, st.st_size)
+                    if key not in newest or candidate > newest[key]:
+                        newest[key] = candidate
+    except OSError:
+        return {}
+    out = {}
+    for key, (stamp, path, inode, size) in newest.items():
         try:
-            with open(meta_path, encoding="utf-8") as f:
-                raw = json.load(f)
-        except Exception:
+            raw = _read_metadata(path, stamp, inode, size)
+        except (OSError, ValueError):
             continue
-        bundle = _hydrate_bundle(raw, tailored_dir)
-        if not bundle:
+        if not isinstance(raw, dict) or raw.get("ref") != key:
             continue
-        md_path = bundle.get("md_path")
-        if md_path and os.path.isfile(md_path):
-            with open(md_path, encoding="utf-8") as f:
-                bundle["markdown"] = f.read()
-        return bundle
-    return None
+        bundle = dict(raw)
+        if isinstance(raw.get("cover_letter"), dict):
+            bundle["cover_letter"] = dict(raw["cover_letter"])
+        for part in (bundle, bundle.get("cover_letter") or {}):
+            filename = os.path.basename(str(part.get("pdf_file") or part.get("pdf_path") or ""))
+            part["pdf_file"] = filename if filename in files else None
+            part.pop("pdf_path", None)
+        out[key] = bundle
+    return out
+
+
+def load_tailored_bundle(resumes_dir, ref):
+    """Load the same bundle selected by queue triage, with local paths and editable text."""
+    if not ref:
+        return None
+    raw = bundle_index(resumes_dir, ref).get(ref)
+    bundle = _hydrate_bundle(raw, os.path.join(resumes_dir, "tailored"))
+    if bundle and bundle.get("md_path"):
+        with open(bundle["md_path"], encoding="utf-8") as f:
+            bundle["markdown"] = f.read()
+    return bundle
 
 
 def find_default_resume(resumes_dir, filename):

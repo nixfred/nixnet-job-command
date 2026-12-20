@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import custom_answers as CA
 import onepassword as OP
@@ -52,12 +52,8 @@ VOLUNTARY_EEO_RE = re.compile(
 )
 
 # File upload inputs.
-RESUME_UPLOAD_RE = re.compile(r"\b(resume|cv|curriculum\s+vitae)\b", re.I)
-COVER_UPLOAD_RE = re.compile(r"\bcover\s+letter\b", re.I)
-OTHER_UPLOAD_RE = re.compile(
-    r"\b(transcript|portfolio|work\s+sample|writing\s+sample|photo|headshot|certificate|reference|additional\s+doc)\b",
-    re.I,
-)
+RESUME_UPLOAD_RE = re.compile(r"\b(r[eé]sum[eé]|cv|curriculum\s+vitae)\b", re.I)
+COVER_UPLOAD_RE = re.compile(r"\bcover\s*letter\b", re.I)
 SAFE_LEARNABLE_IDENTITY_KEYS = frozenset((
     "first_name", "middle_name", "last_name", "suffix", "full_name", "legal_name",
     "preferred_name", "email", "phone", "address", "city", "state", "zip", "country",
@@ -85,6 +81,42 @@ def _clean_label(s):
 
 def _norm(s):
     return re.sub(r"[^a-z0-9]+", " ", _clean_label(s).lower()).strip()
+
+
+SOURCE_RE = re.compile(r"how\s+did\s+you\s+hear|where\s+did\s+you\s+(hear|find)", re.I)
+YEARS_RE = re.compile(r"\byears?\b.*\bexperience\b|\bexperience\b.*\byears?\b", re.I)
+GENERAL_YEARS_RE = re.compile(
+    r"(?:(?:how many|number of) )?(?:total )?years of "
+    r"(?:(?:total|overall|relevant|professional|work|industry) )?experience(?: do you have)?"
+)
+
+
+def _exact_only(label):
+    """A total career duration or residence is not evidence for a specific skill or citizenship."""
+    q = _norm(label)
+    return bool((YEARS_RE.search(q) and not GENERAL_YEARS_RE.fullmatch(q))
+                or re.search(r"\b(passport|citizenship|nationality)\b", q))
+
+
+def job_source(job):
+    """Only report a source identified in this role's tracking history."""
+    source = str(job.get("source") or "").strip()
+    boards = ("LinkedIn", "Indeed", "Wellfound", "Haystack", "Hacker News", "Welcome to the Jungle",
+              "Company Website", "Company Careers", "Referral")
+    matches = [b for b in boards if re.search(r"\b" + re.escape(b) + r"\b", source, re.I)]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def application_url(job):
+    for key in ("apply_url", "posting_url"):
+        value = str(job.get(key) or "").strip()
+        try:
+            url = urlsplit(value)
+            if url.scheme in ("https", "http") and url.hostname and not re.search(r"\s", url.netloc):
+                return value
+        except ValueError:
+            continue
+    return ""
 
 
 def _split_name(full_name):
@@ -132,6 +164,10 @@ def build_identity_map(job, profile, identity_setting, cfg=None):
     legal = id_map.get("legal_name") or (cfg.legal_name if cfg else "") or id_map.get("name") or ""
     display = id_map.get("name") or (cfg.display_name if cfg else "") or legal
     pref_first = id_map.get("preferred_name") or (cfg.first_name if cfg else "") or _split_name(display)[0]
+    if cfg and cfg.display_name == "there" and not id_map.get("name"):
+        display = legal = "" if legal == "there" else legal
+        if pref_first == "there":
+            pref_first = _split_name(display)[0]
     first = id_map.get("first_name") or _split_name(legal)[0]
     last = id_map.get("last_name") or _split_name(legal)[1]
     suffix = id_map.get("suffix") or ""
@@ -247,9 +283,7 @@ def _identity_match(label, name, ident):
     both = lab + " " + nm
 
     # Never hijack work-auth, visa sponsorship, sanctions, or prior-employment questions just because they contain "country".
-    if re.search(r"authori[sz]|eligib|sponsor|visa|citizen|sanction|worked\s+for|previous|hear\s+about|why\s+|passport", lab, re.I):
-        if re.search(r"passport\s+country", lab, re.I) and ident.get("country"):
-            return ident["country"], "identity:country"
+    if _exact_only(lab) or SOURCE_RE.search(lab) or re.search(r"authori[sz]|eligib|sponsor|visa|citizen|sanction|worked\s+for|previous|hear\s+about|why\s+|passport", lab, re.I):
         return None, None
 
     if re.search(r"country\s+and\s+time\s*zone|time\s*zone", lab, re.I):
@@ -376,6 +410,8 @@ def _match_job_answer_entry(label, job_answers):
             continue
         if _norm(a.get("q")) == q_norm:
             return a
+    if _exact_only(label) or SOURCE_RE.search(label):
+        return None
     if len(q_norm) >= 12:
         for a in job_answers or []:
             if not isinstance(a, dict) or not (a.get("a") or "").strip():
@@ -390,7 +426,7 @@ def _match_job_answer_entry(label, job_answers):
     return None
 
 
-def _fact_or_library_match_ex(label, facts, job_answers, answers_lib, custom_answers, learned_map=None, ident=None):
+def _fact_or_library_match_ex(label, facts, job_answers, answers_lib, custom_answers, learned_map=None, ident=None, source=""):
     """Look up a non-identity question across job.answers -> learned mappings -> confirmed facts -> topic rules -> library -> custom_answers.
     Returns (value, source, needs_review, match_kind).
     """
@@ -406,6 +442,14 @@ def _fact_or_library_match_ex(label, facts, job_answers, answers_lib, custom_ans
             "exact" if _norm(hit_ja.get("q")) == q_norm else "substring"
         )
         return str(hit_ja["a"]).strip(), src_tag, bool(hit_ja.get("needs_review")), mk
+
+    if _exact_only(label) or SOURCE_RE.search(label):
+        if SOURCE_RE.search(label) and source:
+            return source, "job:source", False, "exact"
+        for f in facts or []:
+            if _norm(f.get("q")) == q_norm and str(f.get("a") or "").strip():
+                return str(f["a"]).strip(), "fact:" + str(f["q"]), False, "exact"
+        return None, None, False, None
 
     # 1B. Learned verified label mappings from past clean fills (never consent/EEO)
     if learned_map:
@@ -437,7 +481,6 @@ def _fact_or_library_match_ex(label, facts, job_answers, answers_lib, custom_ans
         (r"accommodat", "accommodations"),
         (r"\byears?\s+of\s+(?:total\s+|overall\s+|relevant\s+|professional\s+|work\s+|industry\s+)?experience\b", "years of relevant experience"),
         (r"\beducation\b|\bdegree\b|\buniversity\b|\bschool\b", "education"),
-        (r"how\s+did\s+you\s+hear|where\s+did\s+you\s+(hear|find)", "how did you hear"),
     ]
     clean_lib = [
         a for a in (answers_lib or [])
@@ -454,8 +497,6 @@ def _fact_or_library_match_ex(label, facts, job_answers, answers_lib, custom_ans
             for a in clean_lib:
                 if target in _norm(a.get("question")):
                     return str(a["answer"]).strip(), "answer_library:" + str(a.get("id") or a.get("question")), False, "topic"
-            if target == "how did you hear":
-                return "LinkedIn", "default:source", False, "default"
             # Specific topic matched (like "full-time education") with no fact — do NOT let a broader fact hijack it.
             if target == "full-time education":
                 return None, None, False, None
@@ -545,9 +586,12 @@ def _client_path(cfg, filename, tailored=True):
     return "%s/%s" % (root.rstrip("/"), os.path.basename(filename))
 
 
-def build_packet(job, profile=None, rules=None, facts=None, identity_setting=None, answers_lib=None, resume_bundle=None, cfg=None, learned_map=None):
+def build_packet(job, profile=None, rules=None, facts=None, identity_setting=None, answers_lib=None, resume_bundle=None, cfg=None, learned_map=None, summary=False):
     """Assemble the complete, self-contained pre-flight Application Packet for one job."""
-    ident = build_identity_map(job, profile, identity_setting, cfg=cfg)
+    questions = job.get("questions") or []
+    ident = build_identity_map(job, profile, identity_setting, cfg=cfg) if questions or not summary else {}
+    source = job_source(job)
+    target_url = application_url(job)
     rules = list(rules or [])
     facts = list(facts or [])
     learned_map = learned_map if isinstance(learned_map, dict) else {}
@@ -564,8 +608,9 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     tailored_file = (resume_bundle or {}).get("pdf_file")
     tailored_md = (resume_bundle or {}).get("md_path")
     tailored_txt = (resume_bundle or {}).get("txt_path")
-    has_tailored_pdf = bool(tailored_pdf and os.path.isfile(tailored_pdf))
-    default_fn = job.get("resume_version") or (cfg.default_resume if cfg else "resume.pdf")
+    # The list endpoint already checked filenames against its single directory snapshot.
+    has_tailored_pdf = bool(tailored_file and (summary or (tailored_pdf and os.path.isfile(tailored_pdf))))
+    default_fn = cfg.default_resume if cfg else "resume.pdf"
     resume_filename = tailored_file if has_tailored_pdf else default_fn
     resume_download_url = (
         ("/api/resumes/file/" + quote(tailored_file) + "?download=1")
@@ -575,7 +620,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     resume_info = {
         "tailored": has_tailored_pdf,
         "filename": resume_filename,
-        "pdf_path": tailored_pdf if has_tailored_pdf else None,
+        "pdf_path": (tailored_pdf or tailored_file) if has_tailored_pdf else None,
         "client_path": _client_path(cfg, resume_filename, tailored=has_tailored_pdf),
         "download_url": resume_download_url,
         "md_path": tailored_md if (tailored_md and os.path.isfile(tailored_md)) else None,
@@ -587,15 +632,15 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     }
 
     cl_bundle = (resume_bundle or {}).get("cover_letter") or {}
-    has_cl_pdf = bool(cl_bundle.get("pdf_path") and os.path.isfile(cl_bundle["pdf_path"]))
-    cl_fn = cl_bundle.get("pdf_file") if has_cl_pdf else (job.get("cover_letter") or None)
+    has_cl_pdf = bool(cl_bundle.get("pdf_file") and (summary or (cl_bundle.get("pdf_path") and os.path.isfile(cl_bundle["pdf_path"]))))
+    cl_fn = cl_bundle.get("pdf_file") if has_cl_pdf else None
     cover_info = {
         "generated": has_cl_pdf,
         "filename": cl_fn,
-        "pdf_path": cl_bundle.get("pdf_path") if has_cl_pdf else None,
+        "pdf_path": (cl_bundle.get("pdf_path") or cl_fn) if has_cl_pdf else None,
         "client_path": _client_path(cfg, cl_fn, tailored=True) if has_cl_pdf and cl_fn else None,
         "download_url": ("/api/resumes/file/" + quote(cl_bundle["pdf_file"]) + "?download=1") if (has_cl_pdf and cl_bundle.get("pdf_file")) else None,
-        "text": cl_bundle.get("text") or CA.cover_letter(job),
+        "text": cl_bundle.get("text") or ("" if summary else CA.cover_letter(job)),
         "rule_hits": cl_bundle.get("rule_hits") or [],
         "pdf_error": (cl_bundle.get("pdf_result") or {}).get("error") if not has_cl_pdf else None,
     }
@@ -614,7 +659,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     if not has_cl_pdf:
         missing_artifacts.append({"kind": "cover_letter_pdf", "label": "Tailored Cover Letter PDF", "reason": cover_info["pdf_error"] or "Cover letter PDF not generated yet"})
 
-    questions = job.get("questions") or []
+    required_cover_missing = False
     total_req = 0
     resolved_req = 0
 
@@ -656,10 +701,13 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             ftype not in ("input_text", "text", "url", "textarea") and bool(RESUME_UPLOAD_RE.search(label))
         )
         if is_file_input:
-            if COVER_UPLOAD_RE.search(label):
+            upload_key = (label + " " + name).replace("_", " ")
+            if COVER_UPLOAD_RE.search(upload_key):
+                if required and not has_cl_pdf:
+                    required_cover_missing = True
                 field_plan.append({
                     "label": label, "name": name, "type": ftype, "required": required,
-                    "action": "upload" if cover_info["pdf_path"] else "skip_optional",
+                    "action": "upload" if has_cl_pdf else ("ask_human" if required else "skip_optional"),
                     "value": cover_info["pdf_path"] or "",
                     "download_url": cover_info["download_url"],
                     "filename": cover_info["filename"],
@@ -668,7 +716,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
                 if required and cover_info["pdf_path"]:
                     resolved_req += 1
                 continue
-            if OTHER_UPLOAD_RE.search(label) and not RESUME_UPLOAD_RE.search(label):
+            if not RESUME_UPLOAD_RE.search(upload_key):
                 field_plan.append({
                     "label": label, "name": name, "type": ftype, "required": required,
                     "action": "ask_human" if required else "skip_optional",
@@ -676,7 +724,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
                     "source": "other_document_upload",
                 })
                 if required:
-                    missing_facts.append({"label": label, "type": ftype, "reason": "Additional document upload required"})
+                    missing_facts.append({"label": label or name or "Document", "type": ftype, "reason": "Additional document upload required", "document": True})
                 continue
             field_plan.append({
                 "label": label, "name": name, "type": ftype, "required": required,
@@ -686,13 +734,13 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
                 "filename": resume_info["filename"],
                 "source": "tailored_resume" if resume_info["tailored"] else "default_resume",
             })
-            if required and (resume_info["pdf_path"] or resume_info["filename"]):
+            if required and has_tailored_pdf:
                 resolved_req += 1
             continue
 
         # Cover letter textarea
         if ftype == "textarea" and COVER_UPLOAD_RE.search(label):
-            txt = cover_info["text"]
+            txt = cover_info["text"] or CA.cover_letter(job)
             hits = PR.check(txt, rules)
             if hits:
                 rule_warnings.append({"label": label, "hits": hits})
@@ -716,7 +764,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             else:
                 val, src, needs_rev, match_kind = _fact_or_library_match_ex(
                     label, facts, job.get("answers"), clean_lib, job.get("custom_answers"),
-                    learned_map=learned_map, ident=ident,
+                    learned_map=learned_map, ident=ident, source=source,
                 )
 
         if unapproved_ai is not None:
@@ -742,7 +790,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             continue
 
         # Open-ended essay fallback via custom_answers.extra_composer
-        if val is None and ftype == "textarea":
+        if val is None and ftype == "textarea" and not _exact_only(label) and not SOURCE_RE.search(label):
             fn = CA.extra_composer(label)
             if fn:
                 val = fn(job)
@@ -761,11 +809,6 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             continue
 
         selected_opt = _match_option(val, options) if options else None
-        if options and not selected_opt and src == "default:source":
-            for cand in (job.get("source") or "", "LinkedIn", "Company Website", "Company Careers", "Job Board", "Other"):
-                selected_opt = _match_option(cand, options)
-                if selected_opt:
-                    break
         if options and not selected_opt:
             field_plan.append({
                 "label": label, "name": name, "type": ftype, "required": required,
@@ -825,11 +868,11 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
                 hand_fill_reasons.append(r)
     if fill_hf_active:
         for f in (last_fill.get("failed") or [])[:5]:
-            msg = "Failed field: %s (%s)" % (f.get("label") or "unknown", f.get("error") or "could not verify")
+            msg = "Failed field: %s (%s)" % (f.get("label") or "unknown", f.get("error") or "could not verify") if isinstance(f, dict) else str(f)
             if msg not in hand_fill_reasons:
                 hand_fill_reasons.append(msg)
         for b in (last_fill.get("blockers") or [])[:3]:
-            msg = "Blocker: %s" % (b.get("detail") or b.get("kind") or "manual gate")
+            msg = "Blocker: %s" % (b.get("detail") or b.get("kind") or "manual gate") if isinstance(b, dict) else str(b)
             if msg not in hand_fill_reasons:
                 hand_fill_reasons.append(msg)
 
@@ -853,7 +896,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
     ca_items = job.get("custom_answers")
     has_ca = bool(ca_items and (len(ca_items) if isinstance(ca_items, list) else len(ca_items.get("items") or [])))
     score = 0
-    if job.get("apply_url") or job.get("posting_url"):
+    if target_url:
         score += 15
     if has_jd:
         score += 20
@@ -873,16 +916,70 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         or (probe and probe.get("live") is False)
         or any(isinstance(b, dict) and b.get("kind") == "closed" for b in ((last_fill or {}).get("blockers") or []))
     )
-    has_captcha = bool(
-        (probe and probe.get("has_bot_gate"))
-        or any(isinstance(b, dict) and b.get("kind") == "captcha" for b in ((last_fill or {}).get("blockers") or []))
-    )
+    # A manual clear resolves a previous sign-in or challenge, never a closed listing.
+    # Keep the timestamps so the next probe or fill can report a new blocker.
+    probe_current = bool(probe and not (cleared_at and cleared_at >= probe_at)
+                         and not (last_fill and last_fill.get("ok") and fill_at >= probe_at))
+    fill_blockers = {b.get("kind") for b in ((last_fill or {}).get("blockers") or [])
+                     if isinstance(b, dict) and not (cleared_at and cleared_at >= fill_at)}
+    has_captcha = bool((probe_current and probe.get("has_bot_gate")) or "captcha" in fill_blockers)
+    needs_login = bool((probe_current and probe.get("needs_login")) or "login" in fill_blockers)
+    inactive = job.get("status") not in (None, "", "To apply") or job.get("company_paused")
+    document_issues = []
+    example_profile = os.path.basename(getattr(cfg, "profile_path", "") or "") == "profile.example.json"
+    if example_profile:
+        document_issues.append("Set up your own profile before autofilling.")
+    if not resume_info["guard_ok"]:
+        document_issues.append("Review the flagged claims in the tailored resume.")
+    if cover_info["rule_hits"]:
+        document_issues.append("Review the cover letter against your profile rules.")
+    if (resume_bundle or {}).get("is_example"):
+        document_issues.append("Add your own master resume before autofilling.")
+    if (resume_bundle or {}).get("stale"):
+        if resume_bundle.get("edited"):
+            document_issues.append("The role changed. Review and save your edited resume before filling.")
+        else:
+            document_issues.append("The role has changed since the resume was built. Prepare it again.")
 
-    fill_mode = "hand_fill" if (hand_fill_needed or is_closed or has_captcha) else (
-        "needs_answers" if (missing_facts or pending_ai_reviews or rule_warnings) else (
-            "auto_ready" if (resume_info["tailored"] and (job.get("apply_url") or job.get("posting_url"))) else "needs_prep"
-        )
-    )
+    # A score measures coverage. Only this decision authorizes an automatic handoff.
+    stop_reasons = []
+    if is_closed:
+        stop_reasons.append("This posting is closed.")
+    elif inactive:
+        stop_reasons.append("Company paused." if job.get("company_paused") else "This role is no longer in the apply queue.")
+    if has_captcha:
+        stop_reasons.append("Complete the bot check in your browser.")
+    if needs_login:
+        stop_reasons.append("Sign in to the job portal.")
+    if hand_fill_needed:
+        stop_reasons.extend(hand_fill_reasons or ["The last form check needs manual attention."])
+    if not target_url:
+        stop_reasons.append("Add a valid application link.")
+    if not has_jd:
+        stop_reasons.append("Add the job description to tailor this application.")
+    if not has_tailored_pdf:
+        stop_reasons.append("Build the tailored resume PDF.")
+    if required_cover_missing:
+        stop_reasons.append("Build the required cover letter PDF.")
+    stop_reasons.extend(document_issues)
+    if missing_facts:
+        stop_reasons.append("Complete the missing required fields.")
+    if pending_ai_reviews:
+        stop_reasons.append("Review the flagged draft answers.")
+    if rule_warnings:
+        stop_reasons.append("Resolve the profile rule warnings.")
+    if is_closed:
+        fill_mode = "closed"
+    elif inactive:
+        fill_mode = "inactive"
+    elif hand_fill_needed or has_captcha or needs_login:
+        fill_mode = "hand_fill"
+    elif missing_facts or pending_ai_reviews or rule_warnings:
+        fill_mode = "needs_answers"
+    elif stop_reasons:
+        fill_mode = "needs_prep"
+    else:
+        fill_mode = "auto_ready"
 
     # Blocker triage tags (non-exclusive so Ready roles with a privacy checkbox also appear in Consent)
     blocker_tags = []
@@ -890,9 +987,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         blocker_tags.append("closed")
     if has_captcha:
         blocker_tags.append("captcha")
-    if (probe and probe.get("needs_login")) or any(
-        isinstance(b, dict) and b.get("kind") == "login" for b in ((last_fill or {}).get("blockers") or [])
-    ):
+    if needs_login:
         blocker_tags.append("login_1password")
     if missing_facts or pending_ai_reviews or rule_warnings:
         blocker_tags.append("missing_fact")
@@ -903,10 +998,16 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         blocker_tags.append("consent_waiting")
     if hand_fill_needed:
         blocker_tags.append("hand_fill")
-    if job.get("status") in (None, "", "To apply") and fill_mode == "auto_ready" and not any(
-        t in blocker_tags for t in ("closed", "captcha", "hand_fill", "missing_fact", "login_1password")
-    ):
+    if not stop_reasons:
         blocker_tags.append("ready")
+    # A batch can build missing documents while other fields await review.
+    # Do not keep rebuilding a completed packet, an edited CV or a known manual stop.
+    can_prepare = bool(
+        target_url and not (example_profile or inactive or is_closed or hand_fill_needed or needs_login or has_captcha)
+        and not (resume_bundle or {}).get("edited")
+        and not (resume_bundle or {}).get("is_example")
+        and (not has_tailored_pdf or required_cover_missing or (resume_bundle or {}).get("stale"))
+    )
 
     return {
         "ref": job.get("ref"),
@@ -915,9 +1016,10 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         "company": job.get("company"),
         "role": job.get("role"),
         "ats": job.get("ats"),
-        "apply_url": job.get("apply_url") or job.get("posting_url") or "",
+        "apply_url": target_url,
         "posting_url": job.get("posting_url") or job.get("apply_url") or "",
-        "onepassword_identity": ident["onepassword_identity"],
+        "job_source": source,
+        "onepassword_identity": ident.get("onepassword_identity"),
         "identity": ident,
         "resume": resume_info,
         "cover_letter": cover_info,
@@ -938,6 +1040,8 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
         "hand_fill_needed": hand_fill_needed,
         "hand_fill_reasons": hand_fill_reasons,
         "blocker_tags": blocker_tags,
+        "stop_reasons": stop_reasons,
+        "can_prepare": can_prepare,
         "fill_mode": fill_mode,
         "readiness": {
             "score": min(100, score),
@@ -951,7 +1055,7 @@ def build_packet(job, profile=None, rules=None, facts=None, identity_setting=Non
             "missing_count": len(missing_facts),
             "pending_ai_reviews": len(pending_ai_reviews),
             "rule_warnings": len(rule_warnings),
-            "ready_for_autofill": bool((job.get("apply_url") or job.get("posting_url")) and not missing_facts and not pending_ai_reviews and not rule_warnings and not hand_fill_needed),
+            "ready_for_autofill": not stop_reasons,
         },
         "safety_policy": {
             "never_submit": True,

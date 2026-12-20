@@ -57,9 +57,11 @@ def pick_targets(base, args):
     out = []
     ats_filter = {a.strip().lower() for a in args.ats.split(",") if a.strip()} if args.ats else None
     for j in jobs:
-        if not args.include_stretch and j.get("stretch"):
+        if not args.include_stretch and j.get("stretch") in (True, 1, "true", "1"):
             continue
         if j.get("company_paused"):
+            continue
+        if not (args.probe_only or args.force_crawl) and not j.get("can_prepare", True):
             continue
         if args.starred and not j.get("starred"):
             continue
@@ -95,6 +97,8 @@ def main():
     p.add_argument("--open-first-ready", action="store_true", help="after batch prep, open ONLY the single top auto_ready role in your browser (never opens multiple tabs)")
     p.add_argument("--json", action="store_true", help="print machine-readable JSON report")
     args = p.parse_args()
+    if args.top < 1:
+        p.error("--top must be positive")
     want_cover = not args.no_cover_letter
 
     if args.sync_user:
@@ -160,12 +164,13 @@ def main():
                 "cover_letter": want_cover,
                 "render_pdf": not args.no_pdf,
                 "force_answers": False,
+                "queue_only": not (args.refs or args.force_crawl or args.include_stretch),
             })
             if prep.get("live") is False:
                 results.append({"ref": ref, "company": j.get("company"), "role": j.get("role"), "live": False, "blocker_tags": ["closed"], "crawl": prep.get("crawl")})
                 continue
 
-            if use_llm:
+            if use_llm and not prep.get("skipped"):
                 cm = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
                 with cm:
                     RT.tailor_one(
@@ -189,6 +194,8 @@ def main():
             if not (res_info.get("guard") or {}).get("ok", True):
                 errs.append("Truth guard warnings: %d" % len((res_info.get("guard") or {}).get("issues") or []))
             for mf in pkt.get("missing_facts") or []:
+                if mf.get("document"):
+                    continue
                 key = mf.get("label") or ""
                 if key:
                     rec = missing_by_q.setdefault(key, {"label": key, "refs": [], "options": mf.get("options") or []})
@@ -233,7 +240,8 @@ def main():
         if r.get("fill_mode") == "hand_fill" or "hand_fill" in tags or r.get("error"):
             triage_counts["hand_fill"] += 1
         is_blocked_tag = any(t in tags for t in ("closed", "captcha", "hand_fill", "missing_fact", "login_1password"))
-        if ("ready" in tags or (r.get("fill_mode") == "auto_ready" and not is_blocked_tag)) and not r.get("errors") and r.get("apply_url"):
+        if ("ready" in tags and not is_blocked_tag and not args.probe_only
+                and (r.get("readiness") or {}).get("ready_for_autofill") and not r.get("errors") and r.get("apply_url")):
             triage_counts["ready"] += 1
             ready_roles.append(r)
 
@@ -327,8 +335,8 @@ def main():
                     saved += 1
             if saved:
                 print("Saved %d confirmed facts (and refreshed user.md). Re-run to verify 100%% readiness." % saved)
-    elif not hand_fill_roles and not args.probe_only:
-        print("\nAll prepared roles have CV + Cover Letter PDFs, zero missing facts, and zero hand-fill flags!")
+    elif not args.probe_only:
+        print("\n%d of %d roles are ready for autofill." % (len(ready_roles), len(results)))
 
     _maybe_open_first_ready(sys.stdout)
 

@@ -122,6 +122,9 @@ export interface Job {
   skills?: string[]
   n_questions?: number
   has_tailored_cv?: boolean
+  can_prepare?: boolean
+  company_paused?: boolean
+  stop_reasons?: string[]
   has_cover_letter_pdf?: boolean
   hand_fill_needed?: boolean
   hand_fill_reason?: string | null
@@ -386,6 +389,7 @@ export interface JobResumeInfo {
 // GET /api/jobs/:ref/packet
 export interface MissingFact {
   label: string
+  document?: boolean
   type?: string
   options?: string[]
   suggested?: string
@@ -412,6 +416,8 @@ export interface PacketFieldPlan {
 
 export interface ApplicationPacket {
   ref: string
+  stop_reasons?: string[]
+  can_prepare?: boolean
   status?: string
   company_paused?: boolean
   company: string

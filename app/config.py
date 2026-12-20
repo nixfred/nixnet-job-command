@@ -18,7 +18,7 @@ import sys
 import datetime
 from urllib.parse import urlparse
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 APP_NAME_DEFAULT = "NixNet Job Command"
 BRAND_DEFAULT = "nixfred"
 
@@ -238,8 +238,9 @@ class Config:
             or self.profile.get("display_name")
             or "there"
         )
+        # A full display name must never be repeated in the form's given-name field.
         self.first_name = (
-            g("first_name") or self.profile.get("first_name") or self.display_name
+            g("first_name") or self.profile.get("first_name") or self.display_name.strip().partition(" ")[0]
         )
         # "manual" keeps the stored queue_rank order. "newest_best" ranks by fit plus freshness on every read.
         qo = (os.environ.get("NJC_QUEUE_ORDER") or g("queue_order") or "manual")

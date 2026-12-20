@@ -174,7 +174,7 @@ function JobsPage() {
                     ? Boolean((j.blocker_tags || []).includes("captcha") || j.has_bot_gate)
                     : mode === "closed_probe"
                       ? Boolean((j.blocker_tags || []).includes("closed") || j.status === "Closed")
-                      : (j.fill_mode || "needs_prep") === mode)) &&
+                      : (mode === "needs_prep" && j.can_prepare) || (j.fill_mode || "needs_prep") === mode)) &&
       jobMatches(j, q)
   )
   if (sort === "fit") list.sort((a, b) => (b.fit_score || 0) - (a.fit_score || 0))

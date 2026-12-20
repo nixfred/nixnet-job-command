@@ -70,6 +70,7 @@ class ApiTests(unittest.TestCase):
     def tearDownClass(cls):
         try:
             cls.httpd.shutdown()
+            cls.httpd.server_close()
         except Exception:
             pass
         cls.tmp.cleanup()
@@ -144,6 +145,7 @@ class ApiTests(unittest.TestCase):
     def test_legacy_fred_decides_column_is_detected(self):
         import sqlite3
         c = sqlite3.connect(":memory:")
+        self.addCleanup(c.close)
         c.execute("CREATE TABLE answers(id TEXT, fred_decides INTEGER)")
         self.assertEqual(self.server_mod.detect_answers_flag(c), "fred_decides")
         c.execute("DROP TABLE answers")

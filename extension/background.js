@@ -274,6 +274,24 @@ async function fetchPdfBase64(base, path) {
   };
 }
 
+function requireReady(packet, ref) {
+  if (packet?.ref !== ref || !packet?.resume?.tailored || !packet?.readiness?.ready_for_autofill ||
+      !packet?.blocker_tags?.includes("ready") || packet.company_paused || packet.status !== "To apply") {
+    throw new Error(packet?.stop_reasons?.join(" ") || "Review this role in Job Command before autofilling.");
+  }
+}
+
+async function prepareRole(base, ref) {
+  const result = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/prepare`, "POST", {
+    crawl: true, tailor: true, cover_letter: true, render_pdf: true, force_answers: false, reveal: false,
+  });
+  if (!result.ok || result.blocked || result.live === false) {
+    throw new Error(result.packet?.stop_reasons?.join(" ") || result.errors?.join(" ") ||
+      (result.live === false ? "Posting closed." : "Preparation stopped. Check the role in Job Command."));
+  }
+  return result.packet;
+}
+
 async function resolveTabJob(tabId, pageUrl, tabUrl, opts = {}) {
   const { isTopClaim = false, allowUrlLookup = false } = typeof opts === "boolean"
     ? { isTopClaim: opts, allowUrlLookup: false }
@@ -428,7 +446,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         const ref = String(msg.ref || "").trim();
-        const applyUrl = String(msg.applyUrl || "").trim();
+        let applyUrl = String(msg.applyUrl || "").trim();
         if (!ref || !VALID_REF_RE.test(ref)) throw new Error("Missing or invalid job ref");
         if (!applyUrl || !isHttpUrl(applyUrl)) {
           throw new Error("applyUrl must be an http:// or https:// URL");
@@ -465,20 +483,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
 
-          // Optionally ensure CV + Cover Letter PDFs are prepared right before launching
-          if (msg.prepareFirst) {
-            await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/prepare`, "POST", {
-              crawl: true,
-              tailor: true,
-              cover_letter: true,
-              render_pdf: true,
-              ai_answers: true,
-              force_answers: false,
-              reveal: false,
-            });
-          }
-
-          const tab = await chrome.tabs.create({ url: applyUrl, active: true });
+          const packet = msg.prepareFirst ? await prepareRole(base, ref)
+            : await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/packet`);
+          requireReady(packet, ref);
+          applyUrl = packet.apply_url;
+          if (!isHttpUrl(applyUrl)) throw new Error("No valid application URL in the current packet.");
+          // Register the handoff before navigation, even for an instantly cached form.
+          const tab = await chrome.tabs.create({ url: "about:blank", active: true });
           const store = await chrome.storage.local.get([STORAGE_KEYS.tabJobs]);
           const tabJobs = store[STORAGE_KEYS.tabJobs] || {};
           tabJobs[String(tab.id)] = {
@@ -495,6 +506,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             [STORAGE_KEYS.pendingApply]: { ref, serverUrl: base, applyUrl, tabId: tab.id, ts: Date.now() },
             [STORAGE_KEYS.activeReviewTab]: { tabId: tab.id, ref, ts: Date.now() },
           });
+          await chrome.tabs.update(tab.id, { url: applyUrl });
           sendResponse({ ok: true, tabId: tab.id, ref });
           return;
         } finally {
@@ -542,22 +554,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!ref || !VALID_REF_RE.test(ref)) throw new Error("Missing or invalid job ref");
         await assertAuthorizedTab(sender, ref);
 
-        if (msg.prepareIfMissing) {
-          const pre = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/packet`);
-          if (!pre.resume?.tailored || !pre.cover_letter?.generated) {
-            await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/prepare`, "POST", {
-              crawl: true,
-              tailor: true,
-              cover_letter: true,
-              render_pdf: true,
-              ai_answers: true,
-              force_answers: false,
-              reveal: false,
-            });
-          }
-        }
-
-        const packet = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/packet`);
+        let packet = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/packet`);
+        if (msg.prepareIfMissing && packet.can_prepare) packet = await prepareRole(base, ref);
+        requireReady(packet, ref);
         let resumePdf = null;
         let coverPdf = null;
         const fileErrors = [];
@@ -584,6 +583,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
+        if (fileErrors.length) throw new Error(fileErrors.join(" "));
         let opInfo = null;
         try {
           opInfo = await apiJson(base, `/api/jobs/${encodeURIComponent(ref)}/onepassword`);

@@ -44,7 +44,6 @@ import config as CFG_MOD  # noqa: E402
 import profile_rules as PR  # noqa: E402
 
 
-OTHER_UPLOAD_RE = re.compile(r"\b(transcript|portfolio|work\s+sample|writing\s+sample|photo|headshot|certificate|reference|additional\s+doc)\b", re.I)
 CLOSED_RE = re.compile(r"no longer accepting applications|this job (is|has) (expired|closed)|position has been filled|job not found", re.I)
 
 # Feature 2.1: Bounded multi-step wizard walker allowlist/denylist (NEVER clicks Submit/Apply/Send/Consent/Login!)
@@ -311,11 +310,13 @@ def lookup_field_value(label, name, ftype, packet, option_texts=None):
         return {"action": "human_consent", "value": "", "source": "policy:human_consent"}
 
     n_label = _norm(clean_lab)
-    for fp in packet.get("field_plan") or []:
-        if name and fp.get("name") and fp["name"].lower() == name.lower():
-            return fp
-        if n_label and fp.get("label") and _norm(fp["label"]) == n_label:
-            return fp
+    plans = packet.get("field_plan") or []
+    named = [fp for fp in plans if name and str(fp.get("name") or "").lower() == name.lower()]
+    labelled = [fp for fp in plans if n_label and _norm(fp.get("label")) == n_label]
+    if labelled:
+        return next((fp for fp in labelled if fp in named), labelled[0])
+    if len(named) == 1 and not (AF._exact_only(clean_lab) or AF.SOURCE_RE.search(clean_lab)):
+        return named[0]
 
     # Cover letter textarea directly from packet
     if ftype == "textarea" and AF.COVER_UPLOAD_RE.search(clean_lab):
@@ -345,6 +346,7 @@ def lookup_field_value(label, name, ftype, packet, option_texts=None):
         packet.get("custom_answers"),
         learned_map=packet.get("learned_map") or {},
         ident=packet.get("identity") or {},
+        source=packet.get("job_source") or "",
     )
     if val:
         return {"action": "fill", "value": val, "source": src, "needs_review": rev, "match_kind": mk or "exact"}
@@ -606,17 +608,22 @@ def check_page_blockers(page):
 
 
 def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prepare_first=True, max_steps=MAX_WIZARD_STEPS):
-    if prepare_first and not dry_run:
-        api_call(base, "/api/jobs/%s/prepare" % ref, method="POST", body={
+    packet = api_call(base, "/api/jobs/%s/packet" % ref)
+    if not (force and dry_run):
+        if packet.get("status") != "To apply":
+            return {"ref": ref, "ok": False, "error": "Job status is %s" % packet.get("status")}
+        if packet.get("company_paused"):
+            return {"ref": ref, "ok": False, "error": "Company is paused by apply cap or skip list"}
+
+    if prepare_first and not dry_run and packet.get("can_prepare", True):
+        prep = api_call(base, "/api/jobs/%s/prepare" % ref, method="POST", body={
             "crawl": True, "tailor": True, "cover_letter": True, "render_pdf": True, "force_answers": False, "reveal": False,
         })
-    packet = api_call(base, "/api/jobs/%s/packet" % ref)
-    if not force:
-        if packet.get("status") in ("Applied", "Closed", "Withdrawn", "Rejected"):
-            return {"ref": ref, "ok": False, "error": "Job status is %s (pass --force to override)" % packet.get("status")}
-        if packet.get("company_paused"):
-            return {"ref": ref, "ok": False, "error": "Company is paused by apply cap or skip list (pass --force to override)"}
-
+        if not prep.get("ok") or prep.get("live") is False:
+            return {"ref": ref, "ok": False, "error": "; ".join(prep.get("errors") or ["Posting closed or preparation failed"])}
+        packet = prep.get("packet") or api_call(base, "/api/jobs/%s/packet" % ref)
+    if not dry_run and not (packet.get("readiness") or {}).get("ready_for_autofill"):
+        return {"ref": ref, "ok": False, "error": " ".join(packet.get("stop_reasons") or ["Application needs review"])}
     url = str(packet.get("apply_url") or packet.get("posting_url") or "").strip()
     if not url or urlparse(url).scheme not in ("http", "https"):
         return {"ref": ref, "ok": False, "error": "Job has no valid http(s) apply_url"}
@@ -624,6 +631,8 @@ def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prep
     resume_pdf, res_err = materialize_pdf(base, packet.get("resume"), cache_dir, "%s_Resume.pdf" % ref)
     cover_info = packet.get("cover_letter") or {}
     cover_pdf, cl_err = materialize_pdf(base, cover_info, cache_dir, "%s_CoverLetter.pdf" % ref)
+    if not dry_run and (res_err or not resume_pdf or (cl_err and cover_info.get("download_url"))):
+        return {"ref": ref, "ok": False, "error": res_err or cl_err or "Tailored resume PDF unavailable"}
     rules = packet.get("rules") or []
 
     page = context.new_page()
@@ -696,23 +705,31 @@ def fill_one_job(context, base, ref, cache_dir, dry_run=False, force=False, prep
             for i in range(cnt):
                 loc = file_inputs.nth(i)
                 label = read_field_label(loc)
-                name = loc.get_attribute("name") or ""
-                combo = (label + " " + name).strip()
+                name = loc.get_attribute("name") or loc.get_attribute("id") or ""
+                combo = (label + " " + name).replace("_", " ").strip()
                 if AF.COVER_UPLOAD_RE.search(combo):
+                    if not cover_pdf and is_field_required(loc):
+                        unmatched_req.append({"label": label or "Cover Letter", "name": name, "type": "file"})
                     if cover_pdf and not cover_done and not dry_run:
                         try:
                             loc.set_input_files(cover_pdf)
+                            if loc.evaluate("el => el.files[0]?.name") != os.path.basename(cover_pdf):
+                                raise ValueError("Cover letter upload was not retained")
                             cover_done = True
                             uploaded.append({"label": label or "Cover Letter", "file": os.path.basename(cover_pdf)})
                         except Exception as e:
                             failed.append({"label": label or "Cover Letter", "error": str(e)})
                     continue
-                if OTHER_UPLOAD_RE.search(combo) and not AF.RESUME_UPLOAD_RE.search(combo):
+                if not AF.RESUME_UPLOAD_RE.search(combo):
                     skipped.append({"label": label or name, "reason": "other_document_upload"})
+                    if is_field_required(loc):
+                        unmatched_req.append({"label": label or name or "Document", "name": name, "type": "file"})
                     continue
                 if resume_pdf and not resume_done and not dry_run:
                     try:
                         loc.set_input_files(resume_pdf)
+                        if loc.evaluate("el => el.files[0]?.name") != os.path.basename(resume_pdf):
+                            raise ValueError("Resume upload was not retained")
                         resume_done = True
                         resume_this_step = True
                         uploaded.append({"label": label or "Resume", "file": os.path.basename(resume_pdf)})
@@ -1120,7 +1137,7 @@ def main():
     p.add_argument("--profile-dir", default=os.path.expanduser("~/.cache/njc-browser"), help="persistent browser profile dir when --cdp is not used")
     p.add_argument("--pdf-cache", default=os.path.expanduser("~/.cache/njc-pdfs"), help="persistent local cache for downloaded PDFs (never deleted mid-review)")
     p.add_argument("--no-prepare", action="store_true", help="skip auto-preparing CV + cover letter PDFs before opening form")
-    p.add_argument("--force", action="store_true", help="fill even if status is Applied/Closed or company is paused")
+    p.add_argument("--force", action="store_true", help="allow inactive or paused roles for --dry-run inspection only")
     p.add_argument("--dry-run", action="store_true", help="inspect fields and print fill plan without modifying form inputs")
     p.add_argument("--max-steps", type=int, default=MAX_WIZARD_STEPS, help="max wizard Next/Continue pages to walk (default %d; stops at Review)" % MAX_WIZARD_STEPS)
     p.add_argument("--no-wizard", action="store_true", help="disable multi-step Next/Continue advancing (fill single page only)")
@@ -1139,7 +1156,8 @@ def main():
     refs = list(args.refs)
     if not refs and args.batch > 0:
         jobs = api_call(args.url, "/api/jobs?status=To%20apply")
-        refs = [j["ref"] for j in jobs if not j.get("stretch") and not j.get("company_paused")][:args.batch]
+        refs = [j["ref"] for j in jobs if j.get("stretch") not in (True, 1, "true", "1")
+                and not j.get("company_paused") and "ready" in (j.get("blocker_tags") or [])][:args.batch]
     if not refs:
         raise SystemExit("Pass one or more job refs (e.g. J-506) or --batch N.")
 

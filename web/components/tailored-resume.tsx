@@ -9,28 +9,31 @@ import { CopyButton } from "@/components/job-bits"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { api, firstSafeUrl, hasAutofillExtension, launchExtensionApply, refreshAll, useJobOnePassword, useJobPacket, useJobResume } from "@/lib/api"
-import type { JobDetail, JobResumeInfo, RevealResult } from "@/lib/types"
+import type { ApplicationPacket, JobDetail, JobResumeInfo, RevealResult } from "@/lib/types"
 
 const STYLES = ["clean-blue", "cyber-cyan", "minimal-ats"] as const
 
 export function TailoredResumeCard({
   job,
   compact = false,
+  batchBusy = false,
   onApply,
 }: {
   job: JobDetail
   compact?: boolean
+  batchBusy?: boolean
   onApply?: () => void
 }) {
   const { data: resume } = useJobResume(job.ref)
-  const { data: packet } = useJobPacket(job.ref)
+  const { data: packet, error: packetError, mutate: reloadPacket } = useJobPacket(job.ref)
   const { data: opJob } = useJobOnePassword(job.ref)
-  const [busy, setBusy] = React.useState<string | null>(null)
+  const [operation, setBusy] = React.useState<string | null>(null)
+  const busy = operation || (batchBusy ? "batch" : null)
   const [styleChoice, setStyleChoice] = React.useState<{ ref: string; value: string } | null>(null)
   const [withCover, setWithCover] = React.useState(true)
   const [draft, setDraft] = React.useState<{ key: string; value: string } | null>(null)
@@ -154,95 +157,58 @@ export function TailoredResumeCard({
     }
   }
 
-  // ONE-CLICK PREPARE & APPLY:
-  // 1. Pre-connects / probes the real ATS form + builds custom CV PDF + Cover Letter PDF.
-  // 2. Fails loudly if PDF rendering failed, posting is closed, or truth/rule guard tripped.
-  // 3. Hands off to the NixNet Chrome Extension (if installed) to auto-attach both PDFs and
-  //    fill & verify the form, or opens the application URL cleanly with Download PDFs ready.
+  const launch = async (prepared: ApplicationPacket) => {
+    const targetUrl = firstSafeUrl(prepared.apply_url)
+    if (targetUrl === "#" || !prepared.readiness.ready_for_autofill || prepared.ref !== job.ref) {
+      toast.warning(prepared.stop_reasons?.[0] || "Check the application before autofilling.")
+      return
+    }
+    const res = await launchExtensionApply({ ref: job.ref, applyUrl: targetUrl, singleTab: true })
+    if (!mountedRef.current) return
+    if (!res.ok) {
+      toast.warning(res.error || "Check the extension and try again.")
+      return
+    }
+    onApply?.()
+    toast.success(`Opened ${job.company}. Check the form for the autofill result.`)
+  }
+
   const prepareAndApply = async (autoLaunch: boolean) => {
+    if (busy) return
     setBusy(autoLaunch ? "apply" : "prepare")
     setPrepErrors([])
     try {
+      if (autoLaunch && packet?.readiness.ready_for_autofill) {
+        await launch(packet)
+        return
+      }
       const r = await api<{
-        ok?: boolean
+        ok: boolean
         blocked?: boolean
         live?: boolean
-        live_status?: string
         errors?: string[]
         warnings?: string[]
-        crawl?: { ats?: string; closed_reason?: string; questions_count?: number; fill_mode?: string; hand_fill_reasons?: string[] }
         resume?: JobResumeInfo
-        ai_answers?: { count?: number; used_llm?: boolean; model?: string; llm_error?: string }
-        packet?: { apply_url?: string; hand_fill_needed?: boolean; hand_fill_reasons?: string[]; missing_facts?: { label: string }[] }
+        packet?: ApplicationPacket
       }>(`/api/jobs/${encodeURIComponent(job.ref)}/prepare`, {
         method: "POST",
-        body: {
-          crawl: true,
-          tailor: true,
-          style,
-          cover_letter: withCover,
-          render_pdf: true,
-          ai_answers: true,
-          force_answers: false,
-          reveal: false,
-        },
+        body: { crawl: true, tailor: true, style, cover_letter: withCover, render_pdf: true, force_answers: false },
       })
-      const errs = [...(r.errors || [])].filter((e) => !/^AI draft fallback:/i.test(e))
-      if (r.resume?.pdf_error && !errs.some((e) => e.includes(r.resume!.pdf_error!))) {
-        errs.push(`CV PDF failed: ${r.resume.pdf_error}`)
-      }
-      if (r.resume?.cover_letter_pdf_error && !errs.some((e) => e.includes(r.resume!.cover_letter_pdf_error!))) {
-        errs.push(`Cover letter PDF failed: ${r.resume.cover_letter_pdf_error}`)
-      }
-      if (mountedRef.current) setPrepErrors(errs)
-      await refreshAll()
-      if (!mountedRef.current) return
-
-      if (r.warnings?.length) {
-        toast.warning(r.warnings[0])
-      }
-      if (r.live === false) {
-        toast.error(`STOPPED — Posting appears gone: ${r.crawl?.closed_reason || "closed"}`)
-        return
-      }
-      if (!r.ok) {
-        toast.error(`Prep failed loudly: ${errs[0] || "PDF build failed"}`)
-        return
-      }
-
-      const targetUrl = firstSafeUrl(r.packet?.apply_url, job.apply_url, job.posting_url)
-      if (!autoLaunch) {
-        const qn = r.crawl?.questions_count ? `, ${r.crawl.questions_count} form fields` : ""
-        const cl = r.resume?.cover_letter?.pdf_file ? " + Cover PDF" : ""
-        const aiN = r.ai_answers?.count ? ` + ${r.ai_answers.count} AI answers` : ""
-        toast(`Prepared ${job.ref}${qn} · ${r.resume?.pdf_file || "CV"}${cl}${aiN}`)
-        return
-      }
-
-      if (r.blocked || r.packet?.hand_fill_needed || r.crawl?.fill_mode === "hand_fill") {
-        const why = r.packet?.hand_fill_reasons?.[0] || r.crawl?.hand_fill_reasons?.[0] || errs[0] || "Manual hand-fill required"
-        toast.error(`STOPPED — Hand-fill blocker: ${why}. Review the banner or use Open manually.`)
-        return
-      }
-
-      if (targetUrl === "#") {
-        toast.error("No application URL stored on this role.")
-        return
-      }
-      onApply?.()
-      if (extReady) {
-        const launch = await launchExtensionApply({ ref: job.ref, applyUrl: targetUrl, prepareFirst: false })
-        if (!mountedRef.current) return
-        if (launch.ok) {
-          toast.success(`Launched ${job.company} — Extension is attaching CV + Cover Letter & autofilling!`)
-          return
-        }
-        toast.warning(`Extension handoff failed (${launch.error || "timeout"}); opening tab directly.`)
+      if (mountedRef.current) setPrepErrors(r.errors || [])
+      if (r.live === false) toast.error("This posting is closed.")
+      else if (!r.ok) toast.error(r.errors?.[0] || "Could not build the application documents.")
+      else if (!r.packet || r.blocked || !r.packet.readiness.ready_for_autofill) {
+        toast.warning(r.packet?.stop_reasons?.[0] || "Review the application before filling.")
+      } else if (autoLaunch && mountedRef.current) {
+        // A successful prepare can remove the role from the current filter during revalidation.
+        await launch(r.packet)
       } else {
-        toast(`CV + Cover Letter ready! Opening ${job.company} (install the Extension in Settings → 1Password & Autofill for 1-click fill).`)
+        toast.success(`Prepared ${job.company} for review`)
       }
-      window.open(targetUrl, "_blank", "noopener,noreferrer")
+      if (r.warnings?.length) toast.warning(r.warnings[0])
+      await refreshAll()
     } catch {
+      // The API client displays the error and keeps this role available for retry.
     } finally {
       if (mountedRef.current) setBusy(null)
     }
@@ -255,7 +221,7 @@ export function TailoredResumeCard({
     try {
       await api("/api/profile/facts", { method: "POST", body: { q: label, a: val } })
       setQuickAns((cur) => ({ ...cur, [label]: "" }))
-      toast("Saved to confirmed facts & user.md")
+      toast("Saved as a reusable answer")
       await refreshAll()
     } catch {
     } finally {
@@ -279,21 +245,6 @@ export function TailoredResumeCard({
     }
   }
 
-  const approveAiDraft = async (q: string) => {
-    setBusy("approve-ai")
-    try {
-      await api(`/api/jobs/${encodeURIComponent(job.ref)}/answers/approve`, {
-        method: "POST",
-        body: { q },
-      })
-      toast.success("Approved AI draft for autofill")
-      await refreshAll()
-    } catch {
-    } finally {
-      setBusy(null)
-    }
-  }
-
   const analysis = resume?.analysis
   const guard = resume?.guard
   const readiness = packet?.readiness
@@ -314,71 +265,84 @@ export function TailoredResumeCard({
       handFillReasons.some((r) => /login|sign-?in|1password/i.test(r))
   )
 
-  const actionButtons = (
-    <div className={compact ? "flex flex-wrap items-center gap-2" : "flex flex-wrap items-center justify-end gap-2"}>
-      <Button size="sm" variant="outline" onClick={probeForm} disabled={!!busy} title="Pre-connect to the live job URL to inspect ATS & form fields">
-        <RefreshCwIcon className="size-3.5" />
-        {busy === "probe" ? "Probing…" : "Probe form"}
-      </Button>
-      <Button size="sm" variant="outline" onClick={draftAiAnswers} disabled={!!busy} title="Pre-scan open-ended form questions and draft grounded answers from your CV">
-        <SparklesIcon className="size-3.5" />
-        {busy === "ai" ? "Drafting AI…" : "Draft AI answers"}
-      </Button>
-      <Button size="sm" variant="outline" onClick={() => prepareAndApply(false)} disabled={!!busy}>
-        <SparklesIcon className="size-3.5" />
-        {busy === "prepare" ? "Building…" : resume?.tailored ? "Rebuild CV+CL" : "Prepare CV+CL"}
-      </Button>
-      <Button
-        size={compact ? "sm" : "default"}
-        className="px-4 font-bold"
-        onClick={() => prepareAndApply(true)}
-        disabled={!!busy || applyUrl === "#"}
-      >
-        <ZapIcon className="size-4" />
-        {busy === "apply" ? "Preparing & Launching…" : extReady ? "Prepare & Autofill ↗" : "Prepare & Apply ↗"}
-      </Button>
-    </div>
-  )
-
+  const ready = Boolean(readiness?.ready_for_autofill && !packetError)
+  const active = job.status === "To apply" && !job.company_paused && !packet?.blocker_tags?.includes("closed")
+  const status = packetError ? "Check failed" : !packet ? "Checking…" : ready ? "Ready to fill"
+    : packet.blocker_tags?.includes("closed") ? "Closed" : !active ? "Inactive"
+    : handFillNeeded ? "Manual step" : packet.can_prepare ? "Needs prep" : "Needs review"
+  const steps = [
+    { label: "Job description", done: readiness?.has_jd },
+    { label: "Tailored resume", done: readiness?.has_tailored_resume && guard?.ok !== false },
+    { label: "Cover letter", done: readiness?.has_cover_letter_pdf },
+    { label: readiness?.total_required ? `${readiness.resolved_required}/${readiness.total_required} required` : "Form fields",
+      done: readiness?.has_questions && readiness.resolved_required === readiness.total_required },
+  ]
   return (
-    <Card size={compact ? "sm" : undefined} className={handFillNeeded ? "border-destructive/50" : undefined}>
+    <Card size={compact ? "sm" : undefined} className={handFillNeeded ? "ring-destructive/50" : undefined}>
       <CardHeader>
-        <CardTitle className="flex flex-wrap items-center gap-2 text-lg">
-          <span>Apply Cockpit &amp; Tailored CV</span>
-          {resume?.tailored ? (
-            <Badge variant="secondary">{analysis?.archetype || "tailored"}</Badge>
-          ) : (
-            <Badge variant="muted">needs CV</Badge>
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          <span className="text-lg">Application</span>
+          <Badge variant={ready ? "success" : handFillNeeded || packetError ? "destructive" : "warning"}>{status}</Badge>
+          {analysis?.coverage_pct != null && <Badge variant="secondary">Keyword match {analysis.coverage_pct}%</Badge>}
+          {extReady ? <span className="ml-auto text-xs text-mint">Extension connected</span> : (
+            <Link href="/identity" className="ml-auto text-xs text-mint hover:underline">Set up autofill →</Link>
           )}
-          {resume?.cover_letter?.pdf_file && <Badge variant="secondary">Cover PDF ✓</Badge>}
-          {analysis?.coverage_pct != null && <Badge variant="secondary">JD match {analysis.coverage_pct}%</Badge>}
-          {readiness && (
-            <Badge variant={handFillNeeded ? "destructive" : readiness.ready_for_autofill ? "success" : "warning"}>
-              {handFillNeeded
-                ? "HAND FILL NEEDED"
-                : `Ready ${readiness.score}%${readiness.missing_count ? ` · ${readiness.missing_count} missing` : ""}`}
-            </Badge>
-          )}
-          {extReady ? (
-            <Badge variant="success">Extension ✓</Badge>
-          ) : (
-            <Link href="/identity">
-              <Badge variant="outline" className="cursor-pointer hover:border-mint">
-                Install Extension →
-              </Badge>
-            </Link>
-          )}
-          {guard && !guard.ok && <Badge variant="destructive">Guard warnings ({guard.issues.length})</Badge>}
         </CardTitle>
         <CardDescription>
-          One click probes the live ATS form, builds tailored CV + Cover Letter PDFs off your shared NAS resumes folder, and autofills to Review.
-          {resume?.is_example && " Using example master.md: add yours in Data & API."}
+          {packetError ? "Could not load application checks." : ready
+            ? extReady ? "Autofill stops for your review and consent." : "Documents are ready. Fill the form manually or connect the extension."
+            : resume?.is_example ? "Sample resume in use. Add your master resume in Data & API."
+            : !packet ? "Checking documents and answers…"
+            : packet.can_prepare ? "Build a resume, cover letter and answers for this role."
+            : packet.stop_reasons?.[0] || "Review the documents and answers for this role."}
         </CardDescription>
-        {!compact && <CardAction>{actionButtons}</CardAction>}
       </CardHeader>
 
-      <CardContent className="flex flex-col gap-3">
-        {compact && actionButtons}
+      <CardContent className="flex min-w-0 flex-col gap-3">
+        <ul aria-label="Application checklist" className="grid grid-cols-2 gap-2 border-y py-3 text-xs sm:flex sm:flex-wrap sm:gap-x-4">
+          {steps.map(({label, done}) => (
+            <li key={label} className="flex items-center gap-1.5">
+              <span className="sr-only">{done ? "Available" : "Not available"}</span>
+              {done ? <CheckCircle2Icon className="size-4 shrink-0 text-mint" /> : <span className="size-3.5 shrink-0 rounded-full border border-muted-foreground/70" />}
+              {label}
+            </li>
+          ))}
+        </ul>
+        <div className="flex flex-wrap items-center gap-2 max-sm:-order-1">
+          {packetError ? (
+            <Button size="sm" onClick={() => void reloadPacket()}>Retry checks</Button>
+          ) : (
+            <>
+              {extReady && active && (ready || packet?.can_prepare) && (
+                <Button size="sm" onClick={() => prepareAndApply(true)} disabled={!!busy || applyUrl === "#"}>
+                  <ZapIcon />{busy === "apply" ? "Starting…" : ready ? "Autofill for review" : "Prepare & autofill"}
+                </Button>
+              )}
+              {ready && !extReady && (
+                <Button asChild size="sm">
+                  <a href={firstSafeUrl(packet?.apply_url)} target="_blank" rel="noopener noreferrer" onClick={onApply}>Open form ↗</a>
+                </Button>
+              )}
+              <Button size="sm" variant={ready || extReady && active && packet?.can_prepare ? "outline" : "default"}
+                onClick={() => prepareAndApply(false)} disabled={!!busy || !packet || packet.blocker_tags?.includes("closed")}>
+                <SparklesIcon />{busy === "prepare" ? "Preparing…" : resume?.tailored ? "Rebuild documents" : "Prepare application"}
+              </Button>
+            </>
+          )}
+          <Button size="sm" variant="outline" onClick={probeForm} disabled={!!busy || applyUrl === "#"}>
+            <RefreshCwIcon />{busy === "probe" ? "Checking…" : "Check form"}
+          </Button>
+          <Button size="sm" variant="outline" onClick={draftAiAnswers} disabled={!!busy}>
+            {busy === "ai" ? "Drafting…" : "Draft answers"}
+          </Button>
+        </div>
+        {!ready && !!packet?.stop_reasons?.length && !handFillNeeded && (
+          <ul className="list-inside list-disc text-xs text-warning empty:hidden">
+            {packet.stop_reasons.filter((reason, i) => (packet.can_prepare || i > 0) && !(
+              packet.can_prepare && (reason === "Build the tailored resume PDF." || reason === "Build the required cover letter PDF.")
+            )).map((reason) => <li key={reason}>{reason}</li>)}
+          </ul>
+        )}
         {/* LOUD HAND-FILL / ERROR DIAGNOSTIC BANNER */}
         {handFillNeeded && (
           <Alert variant="destructive">
@@ -386,7 +350,7 @@ export function TailoredResumeCard({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-bold">
                   <AlertTriangleIcon className="size-4 shrink-0" />
-                  HAND FILL REQUIRED — Automation stopped loudly
+                  Check these items before continuing
                 </span>
                 <div className="flex items-center gap-1.5">
                   {applyUrl !== "#" && (
@@ -417,7 +381,7 @@ export function TailoredResumeCard({
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-mint/40 bg-mint/10 px-3 py-2 text-xs">
             <span className="flex items-center gap-1.5 font-medium text-mint">
               <CheckCircle2Icon className="size-4 shrink-0" />
-              Autofill verified ({lastFill.at.replace("T", " ")}): {lastFill.uploaded_count || 0} file(s) attached, {lastFill.filled_count || 0} fields verified. Stopped at Review.
+              Autofill verified ({lastFill.at?.replace("T", " ")}): {lastFill.uploaded_count || 0} file(s) attached, {lastFill.filled_count || 0} fields verified. Stopped at Review.
             </span>
           </div>
         )}
@@ -457,7 +421,7 @@ export function TailoredResumeCard({
                     </a>
                   </Button>
                 )}
-                {displayPath && <CopyButton text={displayPath} label="Copy NAS path" size="xs" />}
+                {displayPath && <CopyButton text={displayPath} label="Copy file path" size="xs" />}
                 {resume?.can_reveal && (
                   <Button size="xs" variant="outline" onClick={() => revealFile("resume")} disabled={!!busy}>
                     <FolderOpenIcon className="size-3" />
@@ -502,8 +466,8 @@ export function TailoredResumeCard({
 
         {/* STYLE, COVER LETTER TOGGLE & 1PASSWORD IDENTITY STRIP */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="flex items-center gap-1 rounded-md border px-1.5 py-0.5">
-            <span className="text-muted-foreground">Style:</span>
+          <div className="flex flex-wrap items-center gap-1 rounded-md border px-1.5 py-0.5">
+            <span className="text-muted-foreground">Style</span>
             {STYLES.map((s) => (
               <button
                 key={s}
@@ -521,11 +485,11 @@ export function TailoredResumeCard({
             ))}
           </div>
           <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
-            <input type="checkbox" checked={withCover} onChange={(e) => setWithCover(e.target.checked)} />
-            <span>+ Cover Letter PDF</span>
+            <input className="size-4 accent-mint" type="checkbox" checked={withCover} onChange={(e) => setWithCover(e.target.checked)} />
+            <span>Include cover letter PDF</span>
           </label>
           {opIdent && (
-            <span className="ml-auto flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 font-mono">
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 font-mono">
               <span className="text-muted-foreground">1Password ({nameMode || "auto"}):</span>
               <b className="text-foreground">{opIdent}</b>
               <CopyButton text={opIdent} label="copy" size="xs" />
@@ -571,7 +535,7 @@ export function TailoredResumeCard({
           <div className="flex flex-col gap-2 rounded-lg border border-warning/45 bg-warning/5 p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <b className="text-warning">
-                AI Drafts Held For Grounding Review ({pendingAiReviews.length}) — excluded from autofill until accepted
+                Review {pendingAiReviews.length} flagged draft{pendingAiReviews.length === 1 ? "" : "s"} in the answers below before autofill
               </b>
             </div>
             {pendingAiReviews.map((pr, idx) => (
@@ -582,14 +546,6 @@ export function TailoredResumeCard({
                     <div className="mt-0.5 text-warning">{pr.issues.join(" · ")}</div>
                   )}
                 </div>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={!!busy}
-                  onClick={() => approveAiDraft(pr.q || pr.label)}
-                >
-                  Approve for autofill
-                </Button>
               </div>
             ))}
           </div>
@@ -643,7 +599,9 @@ export function TailoredResumeCard({
                 All confirmed facts
               </Link>
             </div>
-            {missing.map((m) => (
+            {missing.map((m) => m.document ? (
+              <p key={m.label} className="text-xs">{m.label} requires a separate file. Attach it manually.</p>
+            ) : (
               <div key={m.label} className="flex flex-col gap-1.5 border-t border-warning/20 pt-2 first:border-t-0 first:pt-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="min-w-44 flex-1 text-xs font-medium">{m.label}</span>
@@ -651,14 +609,14 @@ export function TailoredResumeCard({
                     aria-label={m.label}
                     placeholder={m.suggested ? `Suggested: ${m.suggested}` : "Confirm answer to save to user.md…"}
                     className="h-8 min-w-48 flex-1 text-xs"
-                    value={quickAns[m.label] ?? m.suggested ?? ""}
+                    value={quickAns[m.label] ?? ""}
                     onChange={(e) => setQuickAns((cur) => ({ ...cur, [m.label]: e.target.value }))}
                   />
                   <Button
                     size="xs"
                     variant="outline"
-                    disabled={!!busy || !(quickAns[m.label] ?? m.suggested ?? "").trim()}
-                    onClick={() => saveFact(m.label, quickAns[m.label] ?? m.suggested)}
+                    disabled={!!busy || !quickAns[m.label]?.trim()}
+                    onClick={() => saveFact(m.label)}
                   >
                     Save fact
                   </Button>
@@ -670,7 +628,7 @@ export function TailoredResumeCard({
                         key={opt}
                         type="button"
                         disabled={!!busy}
-                        onClick={() => saveFact(m.label, opt)}
+                        onClick={() => setQuickAns((old) => ({ ...old, [m.label]: opt }))}
                         className="rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] hover:border-mint hover:text-mint disabled:opacity-50"
                       >
                         {opt}
@@ -686,7 +644,7 @@ export function TailoredResumeCard({
         {/* HUMAN CONSENT / REVIEW GATES */}
         {!!humanGates.length && (
           <div className="rounded-lg border border-border/70 bg-card/60 px-3 py-2 text-xs text-muted-foreground">
-            <b className="text-foreground">Human-only gates left for your click ({humanGates.length}):</b>{" "}
+            <b className="text-foreground">For your review ({humanGates.length})</b>{" "}
             {humanGates.map((g) => g.label).join(" · ")}
           </div>
         )}
@@ -696,7 +654,7 @@ export function TailoredResumeCard({
           <Collapsible>
             <CollapsibleTrigger className="group flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
               <ChevronDownIcon className="size-3.5 transition-transform group-data-[state=closed]:-rotate-90" />
-              Edit tailored plain-text Markdown ({resume.md_file}) &amp; rebuild PDF
+              Edit tailored resume and rebuild PDF
             </CollapsibleTrigger>
             <CollapsibleContent className="mt-2 flex flex-col gap-2">
               <Textarea
@@ -710,7 +668,7 @@ export function TailoredResumeCard({
                   {busy === "rebuild" ? "Rebuilding…" : "Save .md & Rebuild PDF"}
                 </Button>
                 <span className="text-xs text-muted-foreground">
-                  Runs truth &amp; profile-rule guard before compiling to shared NAS folder.
+                  Checks claims and profile rules before rebuilding.
                 </span>
               </div>
             </CollapsibleContent>

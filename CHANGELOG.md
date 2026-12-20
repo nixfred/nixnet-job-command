@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.1 - 2026-12-19
+
+- The apply queue now shows matching roles alongside application materials and actions. Prepare all eligible matches in order, stop between roles and open one ready form for review. Recording an application requires confirmation.
+- The queue, packet, extension and command-line filler share readiness checks for status, employer pauses, documents, missing answers and human review. The prepare endpoint accepts `queue_only: true` to skip ineligible or completed roles. Reload the unpacked extension after upgrading.
+- Document metadata tracks role changes, missing files and edited resumes. Preparation refreshes untouched custom answers when the posting changes. Unfamiliar uploads and questions about specific experience, citizenship or referral sources require evidence.
+- Stats count gaps between job IDs without allocating a list of every unused ID. The command-line filler's `--force` flag now applies only to `--dry-run` inspection.
+
 ## 0.8.0 - 2026-12-15
 
 Complete Part 2 automation suite + additional Part 1 defense-in-depth hardening across backend, MV3 extension, Playwright CLI builders, and web cockpit.

@@ -19,9 +19,8 @@
 
   const CONSENT_RE = /privacy|consent|certify|acknowledg|declar|arbitration|background\s+check|terms\s+(of|and)|data\s+processing|gdpr|ccpa|agree\s+to|at-will|ai\s+in\s+evaluating|automated\s+decision|non-?compete|post-?employment|sanctions|export\s+control|human\s+being|automated\s+program/i;
   const VOLUNTARY_EEO_RE = /\b(gender|sex|race|ethnic|hispanic|latino|latina|latinx|veteran|protected\s+veteran|disability|disabled|pronouns?|sexual\s+orientation|lgbtq|transgender|eeo|eeoc|ofccp|demographic|self-?identif)\b/i;
-  const RESUME_RE = /\b(resume|cv|curriculum\s+vitae)\b/i;
-  const COVER_RE = /\bcover\s+letter\b/i;
-  const OTHER_UPLOAD_RE = /\b(transcript|portfolio|work\s+sample|writing\s+sample|photo|headshot|certificate|reference|additional\s+doc)\b/i;
+  const RESUME_RE = /\b(r[eé]sum[eé]|cv|curriculum\s+vitae)\b/i;
+  const COVER_RE = /\bcover\s*letter\b/i;
   const SECRET_LABEL_RE = /password|passphrase|secret|token|\bpin\b|\bssn\b|social\s+security|api[_\s-]?key|\btotp\b|\b2fa\b|recovery/i;
   const LABEL_CLEAN_RE = /(?:\s*\*+\s*|\s*\((?:required|optional)\)\s*|\s*\[(?:required|optional)\]\s*)+$/i;
 
@@ -279,7 +278,7 @@
   function isOpenEndedCandidate(label, ftype, isCombo) {
     if (isCombo) return false;
     const lab = cleanLabel(label);
-    if (!lab || lab.length < 8) return false;
+    if (!lab || lab.length < 8 || /\byears?\b.*\bexperience\b|\bexperience\b.*\byears?\b/i.test(lab)) return false;
     if (VOLUNTARY_EEO_RE.test(lab) || CONSENT_RE.test(lab)) return false;
     const skipFactRe = /^(first|last|middle|full|legal|preferred)\s*(first\s*)?name\b|\blegal\s+name\b|\bemail\b|\bphone\b|\bmobile\b|\baddress\b|\bcity\b|\bstate\b|\bzip\b|\bpostal\b|^\s*country(\s+of\s+residence)?\s*$|\blocation\b|\blinkedin(\s+(profile|url))?\b|\bgithub(\s+(profile|url))?\b|\bwebsite(\s+url)?\b|authori[sz]ed\s+to\s+work|(visa|immigration|work)\s+sponsor|\bsponsorship\b|over\s+(the\s+age\s+of\s+)?18|salary|compensation|notice\s+period|start\s+date|relocat|\btravel\b|clearance|how\s+did\s+you\s+hear|referr(er|al)\s+name|current\s+company/i;
     if (skipFactRe.test(lab)) {
@@ -307,13 +306,26 @@
     // ALWAYS respect explicit server "do not fill" plans (human_consent, skip_voluntary, ask_human, skip_optional, upload, review_ai_draft)
     // even when fp.value is empty, so we never fall through to guessing over a server safety decision!
     const STOP_PLAN_ACTIONS = new Set(["human_consent", "skip_voluntary", "ask_human", "skip_optional", "upload", "review_ai_draft"]);
-    for (const fp of packet.field_plan || []) {
-      const hitName = nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase();
-      const hitLabel = nLab && fp.label && norm(fp.label) === nLab;
-      if ((hitName || hitLabel) && (fp.value || STOP_PLAN_ACTIONS.has(fp.action))) {
-        return fp;
-      }
+    const plans = (packet.field_plan || []).filter((fp) => fp.value || STOP_PLAN_ACTIONS.has(fp.action));
+    const sameName = (fp) => nm && fp.name && fp.name.toLowerCase() === nm.toLowerCase();
+    const labelled = plans.filter((fp) => nLab && norm(fp.label) === nLab);
+    const byLabel = labelled.find(sameName) || labelled[0];
+    if (byLabel) return byLabel;
+
+    // A repeated generic field name on a wizard cannot identify a specific skill or legal fact.
+    const sourceQuestion = /how\s+did\s+you\s+hear|where\s+did\s+you\s+(hear|find)/i.test(lab);
+    const duration = /\byears?\b.*\bexperience\b|\bexperience\b.*\byears?\b/.test(nLab);
+    const overall = /^(?:(?:how many|number of) )?(?:total )?years of (?:(?:total|overall|relevant|professional|work|industry) )?experience(?: do you have)?$/.test(nLab);
+    if (sourceQuestion || (duration && !overall) || /\b(passport|citizenship|nationality)\b/.test(nLab)) {
+      const exact = (packet.job_answers || []).find((a) => a.a && norm(a.q) === nLab);
+      if (exact) return packJobAnswer(exact, false);
+      if (sourceQuestion && packet.job_source) return { action: "fill", value: packet.job_source, source: "job:source", match_kind: "exact" };
+      const fact = (packet.facts || []).find((f) => f.a && norm(f.q) === nLab);
+      return fact ? { action: "fill", value: fact.a, source: "fact:" + fact.q, match_kind: "exact" }
+        : { action: "ask_human", value: "", source: "missing" };
     }
+    const named = plans.filter(sameName);
+    if (named.length === 1) return named[0];
 
     // 2. Identity match (legal vs preferred already decided by server packet!)
     const id = packet.identity || {};
@@ -321,7 +333,6 @@
     const nmLow = nm.toLowerCase();
     const guardSkipId = /authori[sz]|eligib|sponsor|visa|citizen|sanction|worked\s+for|previous|hear\s+about|why\s+/i.test(labLow);
     if (!guardSkipId) {
-      if (/passport\s+country/i.test(labLow) && id.country) return { action: "fill", value: id.country, source: "identity:country" };
       // Combined "LinkedIn profile, personal website or blog" -> prefer main website
       if (/linkedin.*(website|blog|portfolio)|(website|blog|portfolio).*linkedin/i.test(labLow)) {
         const w = id.website || id.portfolio || id.linkedin;
@@ -425,7 +436,6 @@
       [/accommodat/i, "accommodations"],
       [/\byears?\s+of\s+(?:total\s+|overall\s+|relevant\s+|professional\s+|work\s+|industry\s+)?experience\b/i, "years of relevant experience"],
       [/\beducation\b|\bdegree\b|\buniversity\b|\bschool\b/i, "education"],
-      [/how\s+did\s+you\s+hear|where\s+did\s+you\s+(hear|find)/i, "how did you hear"],
     ];
     for (const [rx, target] of topics) {
       if (rx.test(labLow)) {
@@ -433,7 +443,6 @@
         if (hitF) return { action: "fill", value: hitF.a, source: "fact:" + hitF.q, match_kind: "topic" };
         const hitL = (packet.answers_lib || []).find((a) => a.answer && norm(a.question).includes(target));
         if (hitL) return { action: "fill", value: hitL.answer, source: "answer_library:" + (hitL.id || hitL.question), match_kind: "topic" };
-        if (target === "how did you hear") return { action: "fill", value: "LinkedIn", source: "default:source", match_kind: "default" };
         if (target === "full-time education") return { action: "unmatched", value: "", source: "none" };
       }
     }
@@ -718,7 +727,9 @@
     hudEl = document.createElement("div");
     hudEl.id = "njc-autofill-hud";
     Object.assign(hudEl.style, {
-      width: "360px",
+      width: "min(360px, calc(100vw - 32px))",
+      boxSizing: "border-box",
+      overflowWrap: "anywhere",
       maxHeight: "75vh",
       overflowY: "auto",
       background: "#0a0f18",
@@ -1087,6 +1098,14 @@
     } finally {
       if (myRunId === activeRunId) {
         isRunning = false;
+        // The final HUD is rendered while the promise is still running.
+        const retry = hudEl?.querySelector("#njc-btn-rerun");
+        if (retry) {
+          retry.disabled = false;
+          retry.textContent = "Autofill This Page";
+          retry.style.cursor = "pointer";
+          retry.style.opacity = "1";
+        }
       }
     }
   }
@@ -1211,7 +1230,11 @@
         const label = getFieldLabel(fi);
         const name = fi.getAttribute("name") || fi.id || "";
         const combo = `${label} ${name}`;
-        if (COVER_RE.test(combo)) {
+        const uploadKey = combo.replace(/_/g, " ");
+        if (COVER_RE.test(uploadKey)) {
+          if (!coverPdf && isFieldRequired(fi)) {
+            unmatchedRequired.push({ label: label || "Cover Letter", name, type: "file" });
+          }
           if (coverPdf && !coverUploaded) {
             const r = await attachFileToInput(fi, coverPdf);
             if (r.ok) {
@@ -1223,8 +1246,9 @@
           }
           continue;
         }
-        if (OTHER_UPLOAD_RE.test(combo) && !RESUME_RE.test(combo)) {
+        if (!RESUME_RE.test(uploadKey)) {
           skipped.push({ label: label || name, reason: "other_document_upload" });
+          if (isFieldRequired(fi)) unmatchedRequired.push({ label: label || name || "Document", name, type: "file" });
           continue;
         }
         if (!resumeUploaded && resumePdf) {
@@ -1824,7 +1848,7 @@
     renderHud({
       ref,
       status: ok ? (humanGates.length ? "warn" : "ok") : "error",
-      badge: ok ? "READY TO SUBMIT" : "HAND FILL NEEDED",
+      badge: ok ? "REVIEW APPLICATION" : "HAND FILL NEEDED",
       opHint,
       opMatches,
       uploaded,

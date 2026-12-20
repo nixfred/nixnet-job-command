@@ -567,7 +567,7 @@ def job_out(c, ref, full=True, policy=None):
     d = json.loads(row["data"])
     d["starred"] = is_starred(d)
     if full:
-        pol = policy if policy is not None else CP.company_policy(c, all_jobs(c), today=today_et())
+        pol = policy if policy is not None else CP.company_policy(c, all_jobs(c, light=False), today=today_et())
         CP.annotate_jobs([d], pol)
         d["screenshots"] = [dict(r) for r in c.execute("SELECT id,filename,caption,ts FROM shots WHERE ref=? ORDER BY ts", (ref,))]
         d["history"] = [dict(r) for r in c.execute("SELECT ts,field,old,new,actor FROM history WHERE ref=? ORDER BY id DESC LIMIT 200", (ref,))]
@@ -595,7 +595,7 @@ DERIVED_FIELDS = frozenset(("company_paused", "pause_until", "pause_reason", "se
                             "n_questions", "who_contacts", "contacts_live", "activity",
                             "has_tailored_cv", "has_cover_letter_pdf", "fill_mode",
                             "missing_facts_count", "pending_ai_reviews", "has_consent_gates",
-                            "needs_login", "has_bot_gate", "blocker_tags"))
+                            "needs_login", "has_bot_gate", "blocker_tags", "stop_reasons", "can_prepare"))
 
 _ref_locks_guard = threading.Lock()
 _ref_locks = {}
@@ -679,233 +679,61 @@ def _custom_count(ca):
         return len(ca.get("items") or ca.get("answers") or [])
     return len(ca)
 
-def _tailored_index():
-    """Fast directory scan of tailored CV & cover letter PDFs by job ref (single os.listdir call)."""
-    cv_refs, cl_refs = set(), set()
-    tailored_dir = os.path.join(RESUMES, "tailored")
-    if not os.path.isdir(tailored_dir):
-        return cv_refs, cl_refs
-    try:
-        names = os.listdir(tailored_dir)
-    except OSError:
-        return cv_refs, cl_refs
-    for n in names:
-        if n.startswith(".") or not n.endswith(".pdf"):
-            continue
-        m_cl = re.search(r"_([A-Za-z0-9\-]+)_CoverLetter\.pdf$", n)
-        if m_cl:
-            cl_refs.add(m_cl.group(1))
-            continue
-        m_cv = re.search(r"_([A-Za-z0-9\-]+)\.pdf$", n)
-        if m_cv:
-            cv_refs.add(m_cv.group(1))
-    return cv_refs, cl_refs
-
-
-def _quick_missing_required(job, facts, ident_setting, learned_map, clean_lib):
-    """Fast missing-required-questions scan for queue triage & light job annotations (no PDF I/O)."""
-    qs = job.get("questions") or []
-    if not qs:
-        return [], False
-    ident = AF.build_identity_map(job, CFG.profile, ident_setting, cfg=CFG)
-    missing = []
-    has_consent = False
-    for q in qs:
-        if not isinstance(q, dict):
-            continue
-        label = str(q.get("label") or q.get("q") or "").strip()
-        name = str(q.get("name") or "").strip()
-        ftype = str(q.get("type") or "text").strip().lower()
-        options = AF._norm_options(q.get("options") if isinstance(q.get("options"), list) else [])
-        if ftype in ("input_hidden", "hidden") or name.lower() in ("latitude", "longitude"):
-            continue
-        opt_blob = " ".join(str(o.get("label") or "") for o in options)
-        if AF.VOLUNTARY_EEO_RE.search(label) or AF.VOLUNTARY_EEO_RE.search(name) or AF.VOLUNTARY_EEO_RE.search(opt_blob):
-            continue
-        if AF.CONSENT_RE.search(label) or AF.CONSENT_RE.search(name) or AF.CONSENT_RE.search(opt_blob):
-            has_consent = True
-            continue
-        if not q.get("required"):
-            continue
-        is_file = (ftype in ("input_file", "file")) or (
-            ftype not in ("input_text", "text", "url", "textarea") and bool(AF.RESUME_UPLOAD_RE.search(label))
-        )
-        if is_file:
-            if AF.OTHER_UPLOAD_RE.search(label) and not AF.RESUME_UPLOAD_RE.search(label):
-                missing.append({"label": label, "type": ftype, "options": []})
-            continue
-        if ftype == "textarea" and AF.COVER_UPLOAD_RE.search(label):
-            continue
-        val, src = AF._identity_match(label, name, ident)
-        if val is None:
-            ja_hit = AF._match_job_answer_entry(label, job.get("answers"))
-            if ja_hit and ja_hit.get("ai_drafted") and ja_hit.get("needs_review") and not ja_hit.get("approved"):
-                continue  # tracked separately as pending_ai_reviews
-            val, src, _rev = AF._fact_or_library_match(
-                label, facts, job.get("answers"), clean_lib, job.get("custom_answers"),
-                learned_map=learned_map, ident=ident,
-            )
-        if val is None and ftype == "textarea" and CA.extra_composer(label):
-            val, src = "__composer__", "composer"
-        if val is None:
-            missing.append({
-                "label": label,
-                "type": ftype,
-                "options": [o.get("label") for o in options[:20] if o.get("label")],
-            })
-        elif options and val != "__composer__":
-            selected_opt = AF._match_option(val, options)
-            if not selected_opt and src == "default:source":
-                for cand in (job.get("source") or "", "LinkedIn", "Company Website", "Company Careers", "Job Board", "Other"):
-                    selected_opt = AF._match_option(cand, options)
-                    if selected_opt:
-                        break
-            if not selected_opt:
-                missing.append({
-                    "label": label,
-                    "type": ftype,
-                    "suggested": val,
-                    "options": [o.get("label") for o in options[:20] if o.get("label")],
-                })
-    return missing, has_consent
-
-
-def _compute_job_triage_state(d, cv_refs, facts_cache, ident_cache, learned_cache, clean_lib_cache):
-    """Canonical blocker/readiness classifier shared by all_jobs() and queue_triage_out()."""
-    ref = d.get("ref") or ""
-    status = d.get("status")
-    answers_list = d.get("answers") or []
-    questions_list = d.get("questions") or []
-    probe = d.get("form_probe") if isinstance(d.get("form_probe"), dict) else None
-    last_fill = d.get("last_fill_report") if isinstance(d.get("last_fill_report"), dict) else None
-    cleared_at = str(d.get("hand_fill_cleared_at") or "")
-    probe_at = str((probe or {}).get("probed_at") or "")
-    fill_at = str((last_fill or {}).get("at") or "")
-
-    probe_hf_active = bool(
-        probe
-        and probe.get("fill_mode") == "hand_fill"
-        and not (cleared_at and cleared_at >= probe_at)
-        and not (last_fill and last_fill.get("ok") and fill_at >= probe_at)
-    )
-    fill_hf_active = bool(
-        last_fill
-        and not last_fill.get("ok")
-        and not (cleared_at and cleared_at >= fill_at)
-    )
-    hf = bool(d.get("hand_fill_needed") or probe_hf_active or fill_hf_active)
-
-    pending_ai = sum(
-        1 for a in answers_list
-        if isinstance(a, dict) and a.get("ai_drafted") and a.get("needs_review") and not a.get("approved")
-    )
-    missing_list = []
-    has_consent = False
-    if status == "To apply" and questions_list:
-        missing_list, has_consent = _quick_missing_required(
-            d, facts_cache, ident_cache, learned_cache, clean_lib_cache
-        )
-    if not has_consent and last_fill and last_fill.get("human_gates"):
-        has_consent = any(isinstance(g, dict) and g.get("kind") == "consent" for g in last_fill["human_gates"])
-
-    needs_login = bool(
-        (probe and probe.get("needs_login"))
-        or any(isinstance(b, dict) and b.get("kind") == "login" for b in ((last_fill or {}).get("blockers") or []))
-    )
-    has_bot = bool(
-        (probe and probe.get("has_bot_gate"))
-        or any(isinstance(b, dict) and b.get("kind") == "captcha" for b in ((last_fill or {}).get("blockers") or []))
-    )
-    is_closed = bool(
-        status == "Closed"
-        or (probe and probe.get("live") is False)
-        or any(isinstance(b, dict) and b.get("kind") == "closed" for b in ((last_fill or {}).get("blockers") or []))
+def _packet_context(c):
+    """Load candidate inputs once per request, including standing writing rules."""
+    return dict(
+        profile=CFG.profile, rules=profile_rules(c), facts=profile_facts(c),
+        identity_setting=_setting(c, "identity", None),
+        answers_lib=[answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question")],
+        cfg=CFG, learned_map=_setting(c, AF.LEARNED_MAP_KEY, {}) or {},
     )
 
-    if status != "To apply":
-        fill_mode = "closed" if is_closed else "inactive"
-    elif hf or is_closed or has_bot:
-        fill_mode = "hand_fill"
-    elif missing_list or pending_ai:
-        fill_mode = "needs_answers"
-    elif ref in cv_refs and (d.get("apply_url") or d.get("posting_url")):
-        fill_mode = "auto_ready"
-    else:
-        fill_mode = "needs_prep"
 
-    tags = []
-    if is_closed:
-        tags.append("closed")
-    if has_bot:
-        tags.append("captcha")
-    if needs_login:
-        tags.append("login_1password")
-    if status == "To apply" and (missing_list or pending_ai):
-        tags.append("missing_fact")
-    if has_consent:
-        tags.append("consent_waiting")
-    if hf:
-        tags.append("hand_fill")
-    if status == "To apply" and fill_mode == "auto_ready" and not any(
-        t in tags for t in ("closed", "captcha", "hand_fill", "missing_fact", "login_1password")
-    ):
-        tags.append("ready")
-
-    return {
-        "hf": hf,
-        "missing_list": missing_list,
-        "pending_ai": pending_ai,
-        "has_consent": has_consent,
-        "needs_login": needs_login,
-        "has_bot": has_bot,
-        "is_closed": is_closed,
-        "fill_mode": fill_mode,
-        "blocker_tags": tags,
-    }
+def _application_packet(job, bundle, context, summary=False):
+    if bundle and bundle.get("role_fingerprint") and bundle["role_fingerprint"] != RES.role_fingerprint(job):
+        bundle = dict(bundle, stale=True)
+    return AF.build_packet(job, resume_bundle=bundle, summary=summary, **context)
 
 
 def all_jobs(c, light=True):
-    cv_refs, cl_refs = _tailored_index() if light else (set(), set())
-    if light:
-        facts_cache = profile_facts(c)
-        ident_cache = _setting(c, "identity", None)
-        learned_cache = _setting(c, AF.LEARNED_MAP_KEY, {}) or {}
-        if not isinstance(learned_cache, dict):
-            learned_cache = {}
-        clean_lib_cache = [
-            a for a in (answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question"))
-            if isinstance(a, dict) and (a.get("answer") or "").strip() and not a.get("needs_review")
-            and "eeo" not in str(a.get("category") or "").lower()
-        ]
     out = []
     for r in c.execute("SELECT data FROM jobs"):
         d = json.loads(r["data"])
         d["starred"] = is_starred(d)
-        if light:
-            ref = d.get("ref") or ""
-            answers_list = d.get("answers") or []
-            questions_list = d.get("questions") or []
-            d["search"] = search_blob(d)
-            d["n_answers"] = len(answers_list)
-            d["n_custom"] = _custom_count(d.get("custom_answers"))
-            d["n_questions"] = len(questions_list)
-            d["has_tailored_cv"] = ref in cv_refs
-            d["has_cover_letter_pdf"] = ref in cl_refs
-            ts = _compute_job_triage_state(d, cv_refs, facts_cache, ident_cache, learned_cache, clean_lib_cache)
-            d["hand_fill_needed"] = ts["hf"]
-            d["missing_facts_count"] = len(ts["missing_list"])
-            d["pending_ai_reviews"] = ts["pending_ai"]
-            d["has_consent_gates"] = ts["has_consent"]
-            d["needs_login"] = ts["needs_login"]
-            d["has_bot_gate"] = ts["has_bot"]
-            d["fill_mode"] = ts["fill_mode"]
-            d["blocker_tags"] = ts["blocker_tags"]
-
-            d.pop("answers", None)
-            d.pop("custom_answers", None)
-            d.pop("questions", None)
-            d.pop("jd", None)
         out.append(d)
+    if light:
+        bundles = RES.bundle_index(RESUMES)
+        context = _packet_context(c)
+        CP.annotate_jobs(out, CP.company_policy(c, out, today=today_et()))
+        for d in out:
+            bundle = bundles.get(d.get("ref")) or {}
+            d["search"] = search_blob(d)
+            d["n_answers"] = len(d.get("answers") or [])
+            d["n_custom"] = _custom_count(d.get("custom_answers"))
+            d["n_questions"] = len(d.get("questions") or [])
+            d["has_tailored_cv"] = bool(bundle.get("pdf_file"))
+            d["has_cover_letter_pdf"] = bool((bundle.get("cover_letter") or {}).get("pdf_file"))
+            # Inactive roles cannot enter auto-prep. Avoid matching hundreds of archived forms.
+            if d.get("status") == "To apply":
+                packet = _application_packet(d, bundle, context, summary=True)
+                tags = packet["blocker_tags"]
+                d["hand_fill_needed"] = packet["hand_fill_needed"]
+                d["missing_facts_count"] = len(packet["missing_facts"])
+                d["pending_ai_reviews"] = len(packet["pending_ai_reviews"])
+                d["has_consent_gates"] = "consent_waiting" in tags
+                d["needs_login"] = "login_1password" in tags
+                d["has_bot_gate"] = "captcha" in tags
+                d["fill_mode"] = packet["fill_mode"]
+                d["blocker_tags"] = tags
+                d["stop_reasons"] = packet["stop_reasons"]
+                d["can_prepare"] = packet["can_prepare"]
+            else:
+                closed = d.get("status") == "Closed"
+                d.update(fill_mode="closed" if closed else "inactive", blocker_tags=["closed"] if closed else [],
+                         can_prepare=False, missing_facts_count=0, pending_ai_reviews=0, has_consent_gates=False,
+                         needs_login=False, has_bot_gate=False)
+            for field in ("answers", "custom_answers", "questions", "jd"):
+                d.pop(field, None)
     if CFG.queue_order == "newest_best":
         QO.order(out, CFG.today(), is_hot, is_starred)
     else:
@@ -1403,6 +1231,8 @@ def _tailor_job_resume_locked_ref(ref, b, actor="resume-tailor", client_ip=None)
     render_pdf_flag = b.get("render_pdf", True) is not False
 
     custom_md = b.get("markdown")
+    if b.get("_saved_role") and b["_saved_role"] != RES.role_fingerprint(j):
+        raise ValueError("The role changed. Review and save your edited resume before filling.")
     if isinstance(custom_md, str) and custom_md.strip():
         tailored_md = custom_md.rstrip() + "\n"
         master_parsed = RES.parse_master_md(master_text) if master_text else {"experience": [], "projects": [], "skills": [], "summaries": {}}
@@ -1429,6 +1259,7 @@ def _tailor_job_resume_locked_ref(ref, b, actor="resume-tailor", client_ip=None)
         analysis=analysis, guard=guard, style=style,
         render_pdf_file=render_pdf_flag, cover_letter=cl,
         preserve_cover_letter=preserve_cl,
+        edited=bool(custom_md and str(custom_md).strip()), is_example=is_example,
     )
     pdf_failed = render_pdf_flag and not bundle.get("pdf_file")
     cl_pdf_failed = bool(want_cover and render_pdf_flag and not ((bundle.get("cover_letter") or {}).get("pdf_file")))
@@ -1443,6 +1274,8 @@ def _tailor_job_resume_locked_ref(ref, b, actor="resume-tailor", client_ip=None)
                 patch["resume_version"] = bundle["md_file"]
             if bundle.get("cover_letter") and bundle["cover_letter"].get("pdf_file"):
                 patch["cover_letter"] = bundle["cover_letter"]["pdf_file"]
+            elif want_cover is not None and j.get("cover_letter"):
+                patch["cover_letter"] = ""
             if patch:
                 patch_job(c, ref, patch, actor=actor)
             cov = analysis.get("coverage_pct")
@@ -1829,22 +1662,9 @@ def job_packet_out(c, ref):
     j = job_out(c, ref, full=False)
     if not j:
         return None
-    pol = CP.company_policy(c, all_jobs(c, light=True), today=today_et())
+    pol = CP.company_policy(c, all_jobs(c, light=False), today=today_et())
     CP.annotate_jobs([j], pol)
-    bundle = RES.load_tailored_bundle(RESUMES, ref)
-    ans_lib = [answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question")]
-    learned_map = _setting(c, AF.LEARNED_MAP_KEY, {}) or {}
-    return AF.build_packet(
-        j,
-        profile=CFG.profile,
-        rules=profile_rules(c),
-        facts=profile_facts(c),
-        identity_setting=_setting(c, "identity", None),
-        answers_lib=ans_lib,
-        resume_bundle=bundle,
-        cfg=CFG,
-        learned_map=learned_map,
-    )
+    return _application_packet(j, RES.load_tailored_bundle(RESUMES, ref), _packet_context(c))
 
 
 def approve_job_answer(c, ref, b, actor="web"):
@@ -1994,15 +1814,9 @@ def sync_job_questions(c, ref, b, actor="njc-extension"):
 
 def queue_triage_out(c):
     """Blocker-grouped triage across the apply queue + shared missing-fact rollup + ordered next-ready list."""
-    cv_refs, _cl_refs = _tailored_index()
-    facts = profile_facts(c)
-    ident_setting = _setting(c, "identity", None)
-    learned_map = _setting(c, AF.LEARNED_MAP_KEY, {}) or {}
-    clean_lib = [
-        a for a in (answer_row(r) for r in c.execute("SELECT * FROM answers ORDER BY sort, category, question"))
-        if isinstance(a, dict) and (a.get("answer") or "").strip() and not a.get("needs_review")
-        and "eeo" not in str(a.get("category") or "").lower()
-    ]
+    bundles = RES.bundle_index(RESUMES)
+    context = _packet_context(c)
+    learned_map = context["learned_map"] or {}
 
     full_jobs = all_jobs(c, light=False)
     pol = CP.company_policy(c, full_jobs, today=today_et())
@@ -2029,7 +1843,7 @@ def queue_triage_out(c):
         if st != "To apply" or is_stretch(d) or d.get("company_paused"):
             continue
         ref = d.get("ref") or ""
-        ts = _compute_job_triage_state(d, cv_refs, facts, ident_setting, learned_map, clean_lib)
+        ts = _application_packet(d, bundles.get(ref), context, summary=True)
         tags = ts["blocker_tags"]
         if "closed" in tags:
             counts["closed"] += 1
@@ -2039,7 +1853,9 @@ def queue_triage_out(c):
             counts["login_1password"] += 1
         if "missing_fact" in tags:
             counts["missing_fact"] += 1
-            for mf in ts["missing_list"]:
+            for mf in ts["missing_facts"]:
+                if mf.get("document"):
+                    continue
                 nlab = AF._norm(mf["label"])
                 if not nlab:
                     continue
@@ -2065,11 +1881,11 @@ def queue_triage_out(c):
                 "role": d.get("role"),
                 "ats": d.get("ats"),
                 "fit_score": d.get("fit_score"),
-                "apply_url": d.get("apply_url") or d.get("posting_url") or "",
+                "apply_url": ts["apply_url"],
                 "posting_url": d.get("posting_url") or "",
-                "has_consent_gates": ts["has_consent"],
+                "has_consent_gates": "consent_waiting" in tags,
             })
-        elif ts["fill_mode"] == "needs_prep":
+        elif ts["can_prepare"] or ts["fill_mode"] == "needs_prep":
             counts["needs_prep"] += 1
 
     ranked_missing = sorted(
@@ -2183,6 +1999,11 @@ def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
             j = job_out(c, ref, full=False)
             if not j:
                 return None
+            if b.get("queue_only"):
+                packet = job_packet_out(c, ref)
+                if is_stretch(j) or not packet["can_prepare"]:
+                    return {"ref": ref, "ok": True, "skipped": True, "packet": packet,
+                            "blocked": not packet["readiness"]["ready_for_autofill"]}
         finally:
             c.close()
 
@@ -2212,9 +2033,15 @@ def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
 
     resume_res = None
     if b.get("tailor", True):
+        prior = RES.load_tailored_bundle(RESUMES, ref)
+        saved_md = prior.get("markdown") if prior and prior.get("edited") else None
+        if prior and prior.get("edited") and not saved_md:
+            raise ValueError("Edited resume text is missing. Restore it before preparing again.")
         # Default cover_letter=True so pressing Prepare/Apply builds BOTH tailored CV PDF & tailored Cover Letter PDF!
         resume_res = tailor_job_resume_unlocked(ref, {
-            "style": b.get("style"),
+            "style": b.get("style") or (prior or {}).get("style"),
+            "markdown": saved_md,
+            "_saved_role": prior.get("role_fingerprint") if saved_md else None,
             "cover_letter": b.get("cover_letter", True) is not False,
             "render_pdf": b.get("render_pdf", True) is not False,
             "reveal": bool(b.get("reveal")),
@@ -2226,7 +2053,7 @@ def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
     if want_ai is True or (want_ai is not False and bool(CFG.llm.get("url") and CFG.llm.get("model"))):
         ai_res = draft_job_answers_unlocked(ref, {
             "force": bool(b.get("force_answers", False)),
-            "include_why_company": True,
+            "include_why_company": bool(b.get("include_why_company", False)),
         }, actor=actor)
 
     with _lock:
@@ -2248,10 +2075,7 @@ def _prepare_job_full_locked_ref(ref, b, actor="auto-prep", client_ip=None):
     if packet and packet.get("hand_fill_needed") and packet.get("hand_fill_reasons"):
         errors.extend(packet["hand_fill_reasons"])
 
-    blocked = bool(
-        (packet and packet.get("hand_fill_needed"))
-        or (crawl_res and crawl_res.get("fill_mode") == "hand_fill")
-    )
+    blocked = bool(errors or not packet or not packet["readiness"]["ready_for_autofill"])
 
     return {
         "ref": ref,
@@ -2303,8 +2127,16 @@ def patch_job(c, ref, body, actor="web"):
         return None
     d = json.loads(row["data"])
     body = dict(body or {})
-    if body.pop("regenerate_custom_answers", False):
-        items = generate_answers(c, d)
+    regenerate = body.pop("regenerate_custom_answers", False)
+    existing = d.get("custom_answers")
+    # Alert imports can generate answers before the full description is available.
+    # Regenerate only machine-owned sets, against the incoming role and questions.
+    refreshed = any(k in body and body[k] != d.get(k) for k in ("jd", "company", "role", "kind", "questions"))
+    untouched = (isinstance(existing, dict) and existing.get("source") == "auto"
+                 and not existing.get("edited_at")
+                 and not any(isinstance(a, dict) and a.get("edited") for a in existing.get("items") or []))
+    if regenerate or (refreshed and untouched and "custom_answers" not in body):
+        items = generate_answers(c, {**d, **body})
         body["custom_answers"] = {"items": items, "generated_at": now(), "source": "auto"}
         body["custom_answers_at"] = now()
     if body.pop("undo_close", False):
@@ -2358,25 +2190,16 @@ def ref_inventory(jobs):
             nums.append(int(m.group(1)))
     if not nums:
         return {"ref_min": None, "ref_max": None, "unused_count": 0, "unused_ranges": []}
-    lo, hi = min(nums), max(nums)
-    have = set(nums)
-    unused = [i for i in range(lo, hi + 1) if i not in have]
-    ranges = []
-    if unused:
-        a = b = unused[0]
-        for n in unused[1:]:
-            if n == b + 1:
-                b = n
-            else:
-                ranges.append((a, b))
-                a = b = n
-        ranges.append((a, b))
+    # Imported references can be very far apart. Never enumerate the unused IDs.
+    issued = sorted(set(nums))
+    lo, hi = issued[0], issued[-1]
+    ranges = [(left + 1, right - 1) for left, right in zip(issued, issued[1:]) if right > left + 1]
     def fmt(a, b):
         return format_ref(a) if a == b else "%s to %s" % (format_ref(a), format_ref(b))
     return {
         "ref_min": lo,
         "ref_max": hi,
-        "unused_count": len(unused),
+        "unused_count": hi - lo + 1 - len(issued),
         "unused_ranges": [fmt(a, b) for a, b in ranges],
     }
 

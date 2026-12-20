@@ -21,6 +21,7 @@ import urllib.request
 from urllib.parse import urlparse
 
 import custom_answers as CA
+from autofill import YEARS_RE
 import profile_rules as PR
 
 
@@ -77,7 +78,7 @@ def _norm(s):
 def is_draftable_question(label, ftype="", options=None):
     """Return True if a form question is a safe, open-ended experience/motivation question suited for AI drafting."""
     lab = _clean_label(label)
-    if not lab or len(lab) < 6:
+    if not lab or len(lab) < 6 or YEARS_RE.search(lab):
         return False
     ft = str(ftype or "").strip().lower()
     if ft in ("input_file", "file", "input_hidden", "hidden", "checkbox", "radio", "boolean", "multi_value_single_select", "multi_value_multi_select", "select"):
