@@ -23,9 +23,10 @@ make web-check     # what CI runs: fails when app/static doesn't match a fresh b
 make run           # serve it from the Python server, as users get it
 ```
 
-Builds are reproducible (the build id is the version in `package.json`), so the same source
-gives the same `app/static`. When you release, bump `version` in `package.json` together with
-`VERSION` in `app/config.py`; a test checks they match.
+Use **Node 24** for the committed export to match CI. Node 26 can change the order of
+metadata and the grouping of inline scripts in every HTML page even with the same lockfile.
+The build ID comes from `package.json`. When you release, bump its `version` together with
+`VERSION` in `app/config.py`. A test checks that they match.
 
 ## Notes
 

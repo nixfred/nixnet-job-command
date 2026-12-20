@@ -720,7 +720,8 @@ class AutomationApiTests(unittest.TestCase):
             seen_paths.append(p)
             return {"ok": True, "path": p, "file": os.path.basename(p), "engine": "Finder", "label": "Show in Finder"}
 
-        with mock.patch.object(RES, "reveal_in_file_manager", side_effect=fake_reveal):
+        with mock.patch.object(server, "_has_local_desktop", return_value=True), \
+                mock.patch.object(RES, "reveal_in_file_manager", side_effect=fake_reveal):
             code, rev_tailor = self.req("POST", "/api/jobs/J-001/resume/tailor", {"cover_letter": True, "render_pdf": False, "reveal": True})
             self.assertEqual(code, 200)
             self.assertTrue(rev_tailor["revealed"]["ok"])
@@ -737,9 +738,18 @@ class AutomationApiTests(unittest.TestCase):
             self.assertTrue(rev_cl["ok"])
             self.assertIn("CoverLetter", seen_paths[2])
 
-        # Reveal on an untailored job returns 404
-        code, _ = self.req("POST", "/api/jobs/J-002/resume/reveal", {})
-        self.assertEqual(code, 404)
+            # A desktop client can distinguish an untailored job from a missing file manager.
+            code, _ = self.req("POST", "/api/jobs/J-002/resume/reveal", {})
+            self.assertEqual(code, 404)
+
+        with mock.patch.object(server, "_has_local_desktop", return_value=False), \
+                mock.patch.object(RES, "reveal_in_file_manager") as reveal:
+            code, remote = self.req("POST", "/api/jobs/J-001/resume/reveal", {})
+            self.assertEqual(code, 200)
+            self.assertTrue(remote["skipped"])
+            self.assertTrue(remote["remote"])
+            self.assertFalse(remote["ok"])
+            reveal.assert_not_called()
 
     def test_new_skills_listed(self):
         code, sk = self.req("GET", "/api/skills")
